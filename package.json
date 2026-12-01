@@ -1,0 +1,8 @@
+{
+  "name": "debate-review-factory",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/"
+  }
+}

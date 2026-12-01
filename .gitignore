@@ -1,0 +1,5 @@
+node_modules/
+config/factory.config.json
+state/
+*.log
+.env
