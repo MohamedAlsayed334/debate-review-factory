@@ -1,0 +1,10 @@
+[Unit]
+Description=Run debate-review-factory PR poller every 3 minutes
+
+[Timer]
+OnBootSec=1min
+OnUnitInactiveSec=3min
+Unit=debate-review-poller.service
+
+[Install]
+WantedBy=timers.target

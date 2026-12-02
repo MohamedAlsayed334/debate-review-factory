@@ -1,0 +1,11 @@
+{
+  "name": "debate-review-factory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "bootstrap": "node bootstrap/install.mjs",
+    "poll": "node poller/poll.mjs",
+    "test": "node --test test/*.test.mjs"
+  }
+}

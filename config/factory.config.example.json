@@ -1,0 +1,38 @@
+{
+  "schemaVersion": 1,
+  "defaults": {
+    "maxChangedFiles": 150,
+    "dailyLimit": 10,
+    "debounceSec": 120,
+    "maxAttempts": 3,
+    "reviewTimeoutSec": 2700,
+    "onTooLarge": "warn",
+    "commentOnTooLarge": true
+  },
+  "identity": {
+    "mode": "gh"
+  },
+  "profiles": {
+    "default": {
+      "mainLane": "review-main",
+      "debateLane": "review-debate",
+      "env": {},
+      "onFindings": "comment",
+      "onTooLarge": "warn"
+    },
+    "strict": {
+      "mainLane": "review-main",
+      "debateLane": "review-debate",
+      "env": {},
+      "onFindings": "block",
+      "onTooLarge": "block"
+    }
+  },
+  "repos": {
+    "OWNER/REPO": {
+      "profile": "default",
+      "trigger": "poll",
+      "authors": ["your-github-login"]
+    }
+  }
+}

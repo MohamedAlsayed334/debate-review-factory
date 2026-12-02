@@ -1,0 +1,16 @@
+[Unit]
+Description=debate-review-factory PR poller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=YOUR_USER
+WorkingDirectory=/home/YOUR_USER/debate-review-factory
+Environment=FACTORY_CONFIG=/home/YOUR_USER/debate-review-factory/config/factory.config.json
+ExecStart=/usr/bin/env node /home/YOUR_USER/debate-review-factory/poller/poll.mjs
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
