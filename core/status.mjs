@@ -1,7 +1,5 @@
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { runGh } from './gh.mjs';
 
-const execFileAsync = promisify(execFile);
 const GH_TIMEOUT_MS = 30_000;
 
 function findingLevel(finding) {
@@ -243,7 +241,7 @@ export async function setStatus({
       if (decision.checkRun.conclusion) {
         args.push('-f', `conclusion=${decision.checkRun.conclusion}`);
       }
-      const { stdout } = await execFileAsync('gh', args, { env, timeout: GH_TIMEOUT_MS });
+      const { stdout } = await runGh(args, { env, timeoutMs: GH_TIMEOUT_MS });
       let createdId = checkRunId;
       try {
         const parsed = JSON.parse(stdout);
@@ -254,8 +252,7 @@ export async function setStatus({
       return { ok: true, checkRunId: createdId };
     }
 
-    await execFileAsync(
-      'gh',
+    await runGh(
       [
         'api',
         '-X',
@@ -268,7 +265,7 @@ export async function setStatus({
         '-f',
         `description=${truncate(decision.description)}`,
       ],
-      { env, timeout: GH_TIMEOUT_MS }
+      { env, timeoutMs: GH_TIMEOUT_MS }
     );
     return { ok: true };
   } catch (err) {
@@ -289,10 +286,9 @@ export async function postTooLargeComment({
 }) {
   const marker = '<!-- debate-review-too-large -->';
   try {
-    const existing = await execFileAsync(
-      'gh',
+    const existing = await runGh(
       ['api', `repos/${repo}/issues/${prNumber}/comments`, '--paginate', '-q', '.[].body'],
-      { env, timeout: GH_TIMEOUT_MS }
+      { env, timeoutMs: GH_TIMEOUT_MS }
     );
     if ((existing.stdout || '').includes(marker)) return true;
 
@@ -302,10 +298,9 @@ export async function postTooLargeComment({
       'Please split this PR into smaller PRs so it can be reviewed.',
     ].join('\n');
 
-    await execFileAsync(
-      'gh',
+    await runGh(
       ['pr', 'comment', String(prNumber), '--repo', repo, '--body', body],
-      { env, timeout: GH_TIMEOUT_MS }
+      { env, timeoutMs: GH_TIMEOUT_MS }
     );
     return true;
   } catch (err) {

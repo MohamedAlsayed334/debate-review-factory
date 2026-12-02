@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { runGh } from './gh.mjs';
 
 const DEFAULT_DOCKER_IMAGE = 'debate-review-sandbox:latest';
 const CONTAINER_REVIEW_SCRIPT = '/opt/skills/debate-review/scripts/review-pr.mjs';
@@ -245,8 +246,7 @@ export async function prepareHostWorktree({
 }
 
 async function resolveBaseSha({ repo, prNumber, env }) {
-  const result = await runCommand(
-    'gh',
+  const result = await runGh(
     ['api', `repos/${repo}/pulls/${prNumber}`, '-q', '.base.sha'],
     { env, timeoutMs: GH_TIMEOUT_MS }
   );
@@ -518,8 +518,7 @@ export async function postHostedReview({
 
   const marker = `<!-- debate-review head=${head}`;
   try {
-    const existing = await runCommand(
-      'gh',
+    const existing = await runGh(
       ['api', `repos/${repo}/pulls/${prNumber}/reviews`, '--paginate', '-q', '.[].body'],
       { env: ghEnv, timeoutMs: GH_TIMEOUT_MS }
     );
@@ -529,8 +528,7 @@ export async function postHostedReview({
     }
 
     const payload = buildReviewPayload(head, body, comments);
-    const posted = await runCommand(
-      'gh',
+    const posted = await runGh(
       ['api', '-X', 'POST', `repos/${repo}/pulls/${prNumber}/reviews`, '--input', '-'],
       { env: ghEnv, input: JSON.stringify(payload), timeoutMs: GH_TIMEOUT_MS }
     );

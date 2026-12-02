@@ -1,13 +1,11 @@
 #!/usr/bin/env node
-import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
 import { createAuthEnvProvider } from '../core/app-token.mjs';
 import { loadConfig } from '../core/config.mjs';
+import { runGh } from '../core/gh.mjs';
 import { reviewIfEligible } from '../core/review.mjs';
 
-const execFileAsync = promisify(execFile);
 const GH_TIMEOUT_MS = 30_000;
 
 const HELP = `poll.mjs — poll configured GitHub repos for PRs needing debate-review
@@ -44,10 +42,9 @@ export function parseArgs(argv) {
 
 export async function listOpenPRNumbers(repo, authEnv = null) {
   const env = authEnv ? { ...process.env, ...authEnv } : process.env;
-  const { stdout } = await execFileAsync(
-    'gh',
+  const { stdout } = await runGh(
     ['api', `repos/${repo}/pulls?state=open&per_page=100`, '--paginate', '-q', '.[].number'],
-    { env, timeout: GH_TIMEOUT_MS }
+    { env, timeoutMs: GH_TIMEOUT_MS }
   );
   return stdout
     .split(/\r?\n/)

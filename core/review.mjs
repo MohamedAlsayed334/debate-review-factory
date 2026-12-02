@@ -1,23 +1,20 @@
-import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
-import { promisify } from 'node:util';
 import { resolveRepo } from './config.mjs';
 import { checkEligible } from './eligibility.mjs';
+import { runGh } from './gh.mjs';
 import { runReview } from './runner.mjs';
 import { postHostedReview, runSandboxReview } from './sandbox.mjs';
 import { claim, countToday, prStateDir, readResult, release, writeResult } from './state.mjs';
 import { decideStatus, postTooLargeComment, setStatus, summarizeReview } from './status.mjs';
 
-const execFileAsync = promisify(execFile);
 const GH_TIMEOUT_MS = 30_000;
 const PR_FIELDS = 'number,url,headRefOid,baseRefOid,isDraft,isCrossRepository,author,changedFiles,state';
 
 async function fetchPR(repo, prNumber, env) {
-  const { stdout } = await execFileAsync(
-    'gh',
+  const { stdout } = await runGh(
     ['pr', 'view', String(prNumber), '--repo', repo, '--json', PR_FIELDS],
-    { env, timeout: GH_TIMEOUT_MS }
+    { env, timeoutMs: GH_TIMEOUT_MS }
   );
   return JSON.parse(stdout);
 }

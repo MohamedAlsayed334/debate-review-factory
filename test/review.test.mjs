@@ -19,7 +19,7 @@ function setupEnv() {
   const ghBehaviorFile = path.join(dir, 'gh-behavior.json');
   const reviewCallsFile = path.join(dir, 'review-calls.log');
   const reviewBehaviorFile = path.join(dir, 'review-behavior.json');
-  fs.writeFileSync(ghBehaviorFile, JSON.stringify({ failStatusOnce: false }));
+  fs.writeFileSync(ghBehaviorFile, JSON.stringify({ failStatusCount: 0 }));
 
   const fakeGh = path.join(binDir, 'gh');
   fs.writeFileSync(
@@ -33,8 +33,8 @@ if (args[0] === 'pr' && args[1] === 'view') {
   process.stdout.write(fs.readFileSync(${JSON.stringify(prStateFile)}, 'utf8'));
   process.exit(0);
 }
-if (args[0] === 'api' && args.some((x) => x.includes('/statuses/')) && ghB.failStatusOnce && !args.includes('state=pending')) {
-  ghB.failStatusOnce = false;
+if (args[0] === 'api' && args.some((x) => x.includes('/statuses/')) && ghB.failStatusCount > 0 && !args.includes('state=pending')) {
+  ghB.failStatusCount -= 1;
   fs.writeFileSync(${JSON.stringify(ghBehaviorFile)}, JSON.stringify(ghB));
   process.stderr.write('transient 503');
   process.exit(1);
@@ -170,9 +170,9 @@ test('exit 3 sets terminal success status, and outbox reconciles failed status p
     assert.ok(exit3Statuses.some((a) => a.includes('state=pending')));
     assert.ok(exit3Statuses.some((a) => a.includes('state=success')));
 
-    // Outbox reconciles when final status call transiently fails
+    // Outbox reconciles when final status call fails across all retry attempts
     ctx.setPR({ ...samplePR, headRefOid: 'sha-outbox' });
-    ctx.setGhBehavior({ failStatusOnce: true });
+    ctx.setGhBehavior({ failStatusCount: 3 });
     ctx.setReview({
       exitCode: 0,
       runJson: { stages: { final: { doc: { findings: [{ status: 'agreed', severity: 'blocking', axis: 'security' }] } } } },
