@@ -1,0 +1,22 @@
+name: debate-review
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: debate-review-${{ github.repository }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    if: ${{ !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository }}
+    runs-on: self-hosted
+    steps:
+      - name: Run debate-review-factory
+        env:
+          FACTORY_REPO: ${{ github.repository }}
+          FACTORY_PR: ${{ github.event.pull_request.number }}
+          FACTORY_CONFIG: /path/to/debate-review-factory/config/factory.config.json
+        run: |
+          "/usr/local/bin/node" "/path/to/debate-review-factory/ci/ci-run.mjs"

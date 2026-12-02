@@ -81,6 +81,11 @@ function buildDecisionFromStored({ existing, repoCfg }) {
   return null;
 }
 
+async function resolveGhEnv(getAuthEnv, staticAuthEnv) {
+  const fresh = getAuthEnv ? await getAuthEnv() : staticAuthEnv;
+  return fresh ? { ...process.env, ...fresh } : process.env;
+}
+
 async function reconcileOutbox({ existing, repoCfg, canonicalRepo, prNumber, headSha, ghEnv, log }) {
   if (!existing) return;
   let updated = { ...existing };
@@ -94,9 +99,14 @@ async function reconcileOutbox({ existing, repoCfg, canonicalRepo, prNumber, hea
         sha: headSha,
         decision,
         identityMode: repoCfg.identity.mode,
+        checkRunId: updated.checkRunId ?? null,
         env: ghEnv,
         log,
       });
+      if (res.checkRunId) {
+        updated.checkRunId = res.checkRunId;
+        changed = true;
+      }
       if (res.ok) {
         updated.statusPosted = true;
         changed = true;
@@ -143,6 +153,7 @@ async function handleTooLarge({ pr, repoCfg, canonicalRepo, prNumber, headSha, d
     startedAt: new Date().toISOString(),
     statusPosted: false,
     commentPosted: !repoCfg.commentOnTooLarge,
+    checkRunId: existing?.checkRunId ?? null,
   };
   writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, record);
 
@@ -158,9 +169,11 @@ async function handleTooLarge({ pr, repoCfg, canonicalRepo, prNumber, headSha, d
     sha: headSha,
     decision,
     identityMode: repoCfg.identity.mode,
+    checkRunId: record.checkRunId,
     env: ghEnv,
     log,
   });
+  if (statusRes.checkRunId) record.checkRunId = statusRes.checkRunId;
   if (statusRes.ok) record.statusPosted = true;
 
   if (repoCfg.commentOnTooLarge) {
@@ -204,7 +217,6 @@ async function preCheckPR({ pr, repoCfg, canonicalRepo, prNumber, dryRun, ghEnv,
       const result = await handleTooLarge({ pr, repoCfg, canonicalRepo, prNumber, headSha, dryRun, existing, ghEnv, log });
       return { done: true, result };
     }
-    // Transient skips (draft, fork, author-not-allowed) are never cached as terminal.
     log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: skipped (${elig.reason})`);
     return { done: true, result: { outcome: 'skipped', reason: elig.reason } };
   }
@@ -215,7 +227,8 @@ async function preCheckPR({ pr, repoCfg, canonicalRepo, prNumber, dryRun, ghEnv,
   }
 
   const prevAttempts = existing?.status === 'failed' ? (existing.attempts ?? 0) : 0;
-  return { done: false, headSha, prevAttempts };
+  const prevCheckRunId = existing?.checkRunId ?? null;
+  return { done: false, headSha, prevAttempts, prevCheckRunId };
 }
 
 async function debouncePR({ initialPr, canonicalRepo, prNumber, debounceSec, ghEnv, sleep }) {
@@ -232,18 +245,23 @@ async function debouncePR({ initialPr, canonicalRepo, prNumber, debounceSec, ghE
 }
 
 async function publishWithOutbox({ stateDir, canonicalRepo, prNumber, headSha, record, decision, identityMode, checkRunId, ghEnv, log }) {
-  writeResult(stateDir, canonicalRepo, prNumber, headSha, { ...record, statusPosted: false });
+  const baseRecord = { ...record, checkRunId: checkRunId ?? record.checkRunId ?? null, statusPosted: false };
+  writeResult(stateDir, canonicalRepo, prNumber, headSha, baseRecord);
   const statusRes = await setStatus({
     repo: canonicalRepo,
     sha: headSha,
     decision,
     identityMode,
-    checkRunId,
+    checkRunId: baseRecord.checkRunId,
     env: ghEnv,
     log,
   });
-  if (statusRes.ok) {
-    writeResult(stateDir, canonicalRepo, prNumber, headSha, { ...record, statusPosted: true });
+  if (statusRes.ok || statusRes.checkRunId) {
+    writeResult(stateDir, canonicalRepo, prNumber, headSha, {
+      ...baseRecord,
+      checkRunId: statusRes.checkRunId ?? baseRecord.checkRunId,
+      statusPosted: statusRes.ok,
+    });
   }
 }
 
@@ -261,6 +279,7 @@ export async function reviewIfEligible({
   sleep = defaultSleep,
   watchIntervalMs = 30_000,
   authEnv = null,
+  getAuthEnv = null,
 }) {
   const repoCfg = resolveRepo(config, repo);
   if (!repoCfg) {
@@ -274,9 +293,9 @@ export async function reviewIfEligible({
 
   assertValidReviewScript(repoCfg.reviewScript);
 
-  const ghEnv = authEnv ? { ...process.env, ...authEnv } : process.env;
   const canonicalRepo = repoCfg.repo;
   const identityMode = repoCfg.identity.mode;
+  let ghEnv = await resolveGhEnv(getAuthEnv, authEnv);
 
   let pr = await fetchPR(canonicalRepo, prNumber, ghEnv);
   let check = await preCheckPR({ pr, repoCfg, canonicalRepo, prNumber, dryRun, ghEnv, log });
@@ -291,11 +310,12 @@ export async function reviewIfEligible({
       ghEnv,
       sleep,
     });
+    ghEnv = await resolveGhEnv(getAuthEnv, authEnv);
     check = await preCheckPR({ pr, repoCfg, canonicalRepo, prNumber, dryRun, ghEnv, log });
     if (check.done) return check.result;
   }
 
-  const { headSha, prevAttempts } = check;
+  const { headSha, prevAttempts, prevCheckRunId } = check;
   const claimInfo = claim(repoCfg.stateDir, canonicalRepo, prNumber, headSha, source, repoCfg.limits.maxAttempts);
   if (!claimInfo) {
     return { outcome: 'claimed-elsewhere' };
@@ -306,7 +326,7 @@ export async function reviewIfEligible({
   let superseded = false;
   let interrupted = false;
   let watchTimer = null;
-  let checkRunId = null;
+  let checkRunId = prevCheckRunId;
 
   const onSignal = () => {
     interrupted = true;
@@ -322,6 +342,7 @@ export async function reviewIfEligible({
         sha: headSha,
         decision: decideStatus({ outcome: 'pending', identityMode }),
         identityMode,
+        checkRunId,
         env: ghEnv,
         log,
       });
@@ -329,7 +350,8 @@ export async function reviewIfEligible({
     }
 
     const outDir = path.join(prStateDir(repoCfg.stateDir, canonicalRepo, prNumber), `${headSha}.run`);
-    const childEnv = { ...repoCfg.profile.env, ...(authEnv ?? {}) };
+    const freshAuth = getAuthEnv ? await getAuthEnv() : authEnv;
+    const childEnv = { ...repoCfg.profile.env, ...(freshAuth ?? {}) };
 
     const { promise, cancel } = runReview({
       script: repoCfg.reviewScript,
@@ -350,7 +372,8 @@ export async function reviewIfEligible({
         if (checkingHead || superseded || interrupted) return;
         checkingHead = true;
         try {
-          const latest = await fetchPR(canonicalRepo, prNumber, ghEnv);
+          const watchEnv = await resolveGhEnv(getAuthEnv, authEnv);
+          const latest = await fetchPR(canonicalRepo, prNumber, watchEnv);
           if (latest.headRefOid !== headSha || latest.state !== 'OPEN' || latest.isDraft) {
             superseded = true;
             cancel();
@@ -366,6 +389,9 @@ export async function reviewIfEligible({
 
     const runRes = await promise;
     if (watchTimer) clearInterval(watchTimer);
+
+    // Refresh auth env before publishing final GitHub status (long reviews can exceed 55m token TTL).
+    ghEnv = await resolveGhEnv(getAuthEnv, authEnv);
 
     if (interrupted) {
       if (!dryRun) {
@@ -494,6 +520,7 @@ export async function reviewIfEligible({
       reason,
       stderrTail: runRes.stderrTail,
       startedAt,
+      checkRunId,
       statusPosted: attempts < repoCfg.limits.maxAttempts,
     };
     writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, record);

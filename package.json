@@ -8,7 +8,9 @@
   },
   "scripts": {
     "bootstrap": "node bootstrap/install.mjs",
+    "setup": "node setup/wizard.mjs",
     "poll": "node poller/poll.mjs",
+    "ci": "node ci/ci-run.mjs",
     "test": "node --test test/*.test.mjs"
   }
 }

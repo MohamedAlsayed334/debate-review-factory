@@ -3,6 +3,7 @@ import { execFile } from 'node:child_process';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { createAuthEnvProvider } from '../core/app-token.mjs';
 import { loadConfig } from '../core/config.mjs';
 import { reviewIfEligible } from '../core/review.mjs';
 
@@ -41,11 +42,12 @@ export function parseArgs(argv) {
   return opts;
 }
 
-export async function listOpenPRNumbers(repo) {
+export async function listOpenPRNumbers(repo, authEnv = null) {
+  const env = authEnv ? { ...process.env, ...authEnv } : process.env;
   const { stdout } = await execFileAsync(
     'gh',
     ['api', `repos/${repo}/pulls?state=open&per_page=100`, '--paginate', '-q', '.[].number'],
-    { timeout: GH_TIMEOUT_MS }
+    { env, timeout: GH_TIMEOUT_MS }
   );
   return stdout
     .split(/\r?\n/)
@@ -55,14 +57,36 @@ export async function listOpenPRNumbers(repo) {
     .filter((n) => Number.isInteger(n) && n > 0);
 }
 
-export async function runPoll({ config, dryRun = false, listPRs = listOpenPRNumbers, review = reviewIfEligible, log = console.log, errorLog = console.error, isShuttingDown = () => false }) {
+export async function runPoll({
+  config,
+  dryRun = false,
+  listPRs = listOpenPRNumbers,
+  review = reviewIfEligible,
+  getAuthEnv = createAuthEnvProvider(config.identity),
+  log = console.log,
+  errorLog = console.error,
+  isShuttingDown = () => false,
+}) {
+  let pollRepos = 0;
+  let authFailures = 0;
+
   for (const [repo, repoCfg] of Object.entries(config.repos)) {
     if (isShuttingDown()) break;
     if (repoCfg.trigger !== 'poll' && repoCfg.trigger !== 'both') continue;
+    pollRepos += 1;
+
+    let authEnv = null;
+    try {
+      authEnv = await getAuthEnv();
+    } catch (err) {
+      authFailures += 1;
+      errorLog(`${repo}: failed to obtain GitHub auth (${err.message}), skipping`);
+      continue;
+    }
 
     let prNumbers;
     try {
-      prNumbers = await listPRs(repo);
+      prNumbers = await listPRs(repo, authEnv);
     } catch (err) {
       errorLog(`${repo}: failed to list PRs (${err.message}), skipping`);
       continue;
@@ -77,6 +101,7 @@ export async function runPoll({ config, dryRun = false, listPRs = listOpenPRNumb
           prNumber,
           source: 'poll',
           dryRun,
+          getAuthEnv,
           log,
         });
         if (dryRun && res.stdoutTail) {
@@ -87,6 +112,8 @@ export async function runPoll({ config, dryRun = false, listPRs = listOpenPRNumb
       }
     }
   }
+
+  return { pollRepos, authFailures };
 }
 
 async function main() {
@@ -108,7 +135,10 @@ async function main() {
   process.on('SIGTERM', markShutdown);
 
   try {
-    await runPoll({ config, dryRun: opts.dryRun, isShuttingDown: () => shuttingDown });
+    const summary = await runPoll({ config, dryRun: opts.dryRun, isShuttingDown: () => shuttingDown });
+    if (summary.pollRepos > 0 && summary.authFailures === summary.pollRepos) {
+      process.exit(1);
+    }
   } finally {
     process.removeListener('SIGINT', markShutdown);
     process.removeListener('SIGTERM', markShutdown);

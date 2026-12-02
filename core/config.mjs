@@ -37,9 +37,17 @@ const REPO_KEYS = new Set([
   'commentOnTooLarge',
 ]);
 const IDENTITY_GH_KEYS = new Set(['mode']);
+const IDENTITY_APP_KEYS = new Set(['mode', 'appId', 'installationId', 'privateKeyPath']);
 
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 const REPO_SEGMENT_RE = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
+
+/** Validate `OWNER/REPO` without dot-segment traversal. */
+export function isValidRepoName(repoName) {
+  if (typeof repoName !== 'string') return false;
+  const parts = repoName.split('/');
+  return parts.length === 2 && REPO_SEGMENT_RE.test(parts[0]) && REPO_SEGMENT_RE.test(parts[1]);
+}
 const SECRET_OR_DANGEROUS_ENV_RE = /^(NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|PATH|GH_TOKEN|GITHUB_TOKEN|FACTORY_CONFIG)$|TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL/i;
 
 const DEFAULT_LIMITS = {
@@ -114,12 +122,28 @@ function validateLimitsAndPolicies(obj, context) {
 function validateIdentity(identity) {
   if (identity === undefined) return { mode: 'gh' };
   if (!isPlainObject(identity)) throw new Error('identity must be an object');
-  if (identity.mode === 'github-app') {
-    throw new Error('identity.mode "github-app" is not supported yet (Step 2 adds GitHub App token auth)');
+  validateEnum(identity.mode, ['gh', 'github-app'], 'identity.mode');
+
+  if (identity.mode === 'gh') {
+    assertKnownKeys(identity, IDENTITY_GH_KEYS, 'identity');
+    return { mode: 'gh' };
   }
-  validateEnum(identity.mode, ['gh'], 'identity.mode');
-  assertKnownKeys(identity, IDENTITY_GH_KEYS, 'identity');
-  return { mode: 'gh' };
+
+  assertKnownKeys(identity, IDENTITY_APP_KEYS, 'identity');
+  for (const field of ['appId', 'installationId']) {
+    const val = identity[field];
+    const str = typeof val === 'number' && Number.isInteger(val) ? String(val) : val;
+    if (typeof str !== 'string' || !/^[1-9][0-9]*$/.test(str)) {
+      throw new Error(`identity.${field} must be a positive integer or numeric ID string`);
+    }
+  }
+  assertAbsolutePath(identity.privateKeyPath, 'identity.privateKeyPath');
+  return {
+    mode: 'github-app',
+    appId: String(identity.appId),
+    installationId: String(identity.installationId),
+    privateKeyPath: identity.privateKeyPath,
+  };
 }
 
 function validateProfile(name, profile) {
@@ -168,8 +192,7 @@ function validateProfile(name, profile) {
 
 function validateRepo(repoName, repo, profiles) {
   const ctx = `repos.${repoName}`;
-  const parts = repoName.split('/');
-  if (parts.length !== 2 || !REPO_SEGMENT_RE.test(parts[0]) || !REPO_SEGMENT_RE.test(parts[1])) {
+  if (!isValidRepoName(repoName)) {
     throw new Error(`Invalid repo key "${repoName}" (expected OWNER/REPO without dot segments)`);
   }
   if (!isPlainObject(repo)) {

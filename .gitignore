@@ -1,6 +1,7 @@
 node_modules/
 config/factory.config.json
 state/
+generated/
 *.log
 .env
 *.pem

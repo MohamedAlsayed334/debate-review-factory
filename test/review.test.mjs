@@ -263,3 +263,96 @@ test('retries up to maxAttempts, enforces daily limit, cancels mid-run, dedupes 
     ctx.cleanup();
   }
 });
+
+test('github-app mode persists checkRunId across retries and updates the same check run', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drf-app-rev-'));
+  const binDir = path.join(dir, 'bin');
+  const stateDir = path.join(dir, 'state');
+  fs.mkdirSync(binDir, { recursive: true });
+  const ghCallsFile = path.join(dir, 'gh.log');
+  const prFile = path.join(dir, 'pr.json');
+  const revScript = path.join(dir, 'rev.mjs');
+  const exitFile = path.join(dir, 'exit.txt');
+  fs.writeFileSync(exitFile, '1');
+  fs.writeFileSync(prFile, JSON.stringify({ ...samplePR, headRefOid: 'sha-cr' }));
+  fs.writeFileSync(
+    revScript,
+    `import fs from 'node:fs';
+import path from 'node:path';
+const code = Number(fs.readFileSync(${JSON.stringify(exitFile)}, 'utf8').trim());
+const outIdx = process.argv.indexOf('--out-dir');
+if (code === 0 && outIdx !== -1) {
+  const out = process.argv[outIdx + 1];
+  fs.mkdirSync(out, { recursive: true });
+  fs.writeFileSync(path.join(out, 'run.json'), JSON.stringify({ stages: { main: { doc: { findings: [] } }, debate: { doc: { new_findings: [] } } } }));
+}
+process.exit(code);
+`
+  );
+
+  const fakeGh = path.join(binDir, 'gh');
+  fs.writeFileSync(
+    fakeGh,
+    `#!/usr/bin/env node
+import fs from 'node:fs';
+const args = process.argv.slice(2);
+fs.appendFileSync(${JSON.stringify(ghCallsFile)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'pr' && args[1] === 'view') {
+  process.stdout.write(fs.readFileSync(${JSON.stringify(prFile)}, 'utf8'));
+  process.exit(0);
+}
+if (args[0] === 'api' && args.includes('repos/owner/repo/check-runs')) {
+  process.stdout.write(JSON.stringify({ id: 555 }));
+  process.exit(0);
+}
+process.exit(0);
+`,
+    { mode: 0o755 }
+  );
+
+  const origPath = process.env.PATH;
+  process.env.PATH = `${binDir}:${origPath}`;
+
+  try {
+    const config = validateConfig({
+      schemaVersion: 1,
+      defaults: { reviewScript: revScript, stateDir, debounceSec: 0, dailyLimit: 5, maxAttempts: 3, stageTimeoutSec: 60, reviewTimeoutSec: 60 },
+      identity: { mode: 'github-app', appId: '1', installationId: '2', privateKeyPath: '/tmp/dummy.pem' },
+      profiles: { strict: { mainLane: 'a', debateLane: 'b', onFindings: 'block' } },
+      repos: { 'owner/repo': { profile: 'strict', trigger: 'poll', authors: ['alice'] } },
+    });
+
+    // Attempt 1 fails -> saves checkRunId 555
+    const r1 = await reviewIfEligible({
+      config,
+      repo: 'owner/repo',
+      prNumber: 10,
+      source: 'poll',
+      getAuthEnv: async () => ({ GH_TOKEN: 'tok-1' }),
+      log: () => {},
+    });
+    assert.equal(r1.outcome, 'failed');
+    assert.equal(readResult(stateDir, 'owner/repo', 10, 'sha-cr').checkRunId, 555);
+
+    // Attempt 2 succeeds -> PATCHes check-run 555 (never creates a second check run)
+    fs.writeFileSync(exitFile, '0');
+    const r2 = await reviewIfEligible({
+      config,
+      repo: 'owner/repo',
+      prNumber: 10,
+      source: 'poll',
+      getAuthEnv: async () => ({ GH_TOKEN: 'tok-2' }),
+      log: () => {},
+    });
+    assert.deepEqual(r2, { outcome: 'done', counts: { p0: 0, p1: 0, p2: 0 } });
+
+    const calls = fs.readFileSync(ghCallsFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+    const postCount = calls.filter((a) => a.includes('POST') && a.includes('repos/owner/repo/check-runs')).length;
+    const patchCalls = calls.filter((a) => a.includes('PATCH') && a.includes('repos/owner/repo/check-runs/555'));
+    assert.equal(postCount, 1);
+    assert.equal(patchCalls.length, 2);
+  } finally {
+    process.env.PATH = origPath;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

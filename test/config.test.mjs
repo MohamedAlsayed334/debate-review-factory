@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { loadConfig, resolveRepo, validateConfig } from '../core/config.mjs';
+import { isValidRepoName, loadConfig, resolveRepo, validateConfig } from '../core/config.mjs';
 
 function makeValidConfig() {
   return {
@@ -100,8 +100,20 @@ test('config validation rejects invalid fields, dot segments, dangerous env, and
     ['Invalid repo key', (c) => { c.repos['owner/..'] = c.repos['Alice/My-Repo']; }],
     ['trigger', (c) => { c.repos['Alice/My-Repo'].trigger = 'webhook'; }],
     ['authors', (c) => { c.repos['Alice/My-Repo'].authors = []; }],
-    ['not supported yet', (c) => {
-      c.identity = { mode: 'github-app', appId: '1', installationId: '2', privateKeyPath: '/tmp/a.pem' };
+    ['identity.privateKeyPath', (c) => {
+      c.identity = { mode: 'github-app', appId: '1', installationId: '2', privateKeyPath: 'rel.pem' };
+    }],
+    ['identity.appId', (c) => {
+      c.identity = { mode: 'github-app', appId: '', installationId: '2', privateKeyPath: '/tmp/a.pem' };
+    }],
+    ['identity.appId', (c) => {
+      c.identity = { mode: 'github-app', appId: '0', installationId: '2', privateKeyPath: '/tmp/a.pem' };
+    }],
+    ['identity.appId', (c) => {
+      c.identity = { mode: 'github-app', appId: ' 12 ', installationId: '2', privateKeyPath: '/tmp/a.pem' };
+    }],
+    ['identity.installationId', (c) => {
+      c.identity = { mode: 'github-app', appId: '1', installationId: 'abc', privateKeyPath: '/tmp/a.pem' };
     }],
   ];
 
@@ -114,4 +126,25 @@ test('config validation rejects invalid fields, dot segments, dangerous env, and
       `Expected error mentioning "${expectedText}"`
     );
   }
+});
+
+test('isValidRepoName rejects whitespace, newlines, dot segments, and extra slashes', () => {
+  assert.equal(isValidRepoName('owner/repo'), true);
+  assert.equal(isValidRepoName('owner/repo\n'), false);
+  assert.equal(isValidRepoName('../bad'), false);
+  assert.equal(isValidRepoName('owner/..'), false);
+  assert.equal(isValidRepoName('owner/repo/extra'), false);
+  assert.equal(isValidRepoName('a b/c'), false);
+});
+
+test('config accepts valid github-app identity and normalizes numeric IDs to strings', () => {
+  const cfg = makeValidConfig();
+  cfg.identity = { mode: 'github-app', appId: 12345, installationId: 67890, privateKeyPath: '/etc/drf/app.pem' };
+  const parsed = validateConfig(cfg);
+  assert.deepEqual(parsed.identity, {
+    mode: 'github-app',
+    appId: '12345',
+    installationId: '67890',
+    privateKeyPath: '/etc/drf/app.pem',
+  });
 });
