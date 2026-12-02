@@ -173,72 +173,78 @@ async function pickDial(cli) {
 }
 
 async function selectOrCreateLane(roleLabel, { clis, configScript, lanes, excludeLane = null }) {
-  const capableKeys = new Set(clis.map((c) => c.key));
-  const compatibleNames = Object.keys(lanes).filter(
-    (name) => name !== excludeLane && capableKeys.has(lanes[name]?.implementer)
-  );
-  const defaultName = roleLabel === 'main' ? 'review-main' : 'review-debate';
+  while (true) {
+    const capableKeys = new Set(clis.map((c) => c.key));
+    const compatibleNames = Object.keys(lanes).filter(
+      (name) => name !== excludeLane && capableKeys.has(lanes[name]?.implementer)
+    );
+    const defaultName = roleLabel === 'main' ? 'review-main' : 'review-debate';
 
-  if (compatibleNames.length > 0) {
-    const options = [
-      ...compatibleNames.map((name) => {
-        const l = lanes[name];
-        const dial = l.variant ? `, variant=${l.variant}` : l.effort ? `, effort=${l.effort}` : '';
-        return {
-          label: `Use existing lane "${name}" (${l.implementer}${l.model ? `, ${l.model}` : ''}${dial})`,
-          value: { action: 'use', name },
-        };
-      }),
-      { label: `Create or update a lane for ${roleLabel}`, value: { action: 'create' } },
-    ];
+    if (compatibleNames.length > 0) {
+      const options = [
+        ...compatibleNames.map((name) => {
+          const l = lanes[name];
+          const dial = l.variant ? `, variant=${l.variant}` : l.effort ? `, effort=${l.effort}` : '';
+          return {
+            label: `Use existing lane "${name}" (${l.implementer}${l.model ? `, ${l.model}` : ''}${dial})`,
+            value: { action: 'use', name },
+          };
+        }),
+        { label: `Create or update a lane for ${roleLabel}`, value: { action: 'create' } },
+      ];
 
-    const matchIdx = compatibleNames.indexOf(defaultName);
-    const initialIndex = matchIdx !== -1 ? matchIdx : options.length - 1;
-    const choice = await selectOne({
-      title: `Choose ${roleLabel} lane`,
-      options,
-      initialIndex,
+      const matchIdx = compatibleNames.indexOf(defaultName);
+      const initialIndex = matchIdx !== -1 ? matchIdx : options.length - 1;
+      const choice = await selectOne({
+        title: `Choose ${roleLabel} lane`,
+        options,
+        initialIndex,
+      });
+      if (choice.action === 'use') {
+        return { laneName: choice.name, lanes };
+      }
+    } else {
+      console.log(`\nNo compatible read-only lanes available for ${roleLabel} — creating "${defaultName}".`);
+    }
+
+    const laneName = await promptInput(
+      `Lane name for ${roleLabel}`,
+      defaultName,
+      (v) => {
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v)) {
+          return 'must start with alphanumeric and use only A-Z, a-z, 0-9, ., _, -';
+        }
+        if (excludeLane && v === excludeLane) {
+          return `must be different from main lane "${excludeLane}"`;
+        }
+        return null;
+      }
+    );
+
+    const cli = await selectOne({
+      title: `Choose reviewer CLI for "${laneName}"`,
+      options: clis.map((c) => ({
+        label: `${c.key} (${c.version || 'installed'}${c.authenticated === true ? ', logged in' : ''})`,
+        value: c,
+      })),
     });
-    if (choice.action === 'use') {
-      return { laneName: choice.name, lanes };
+
+    const model = cli.supports.includes('model') ? await pickModel(cli) : '';
+    const { effort, variant } = await pickDial(cli);
+    const entry = buildLaneEntry({ implementer: cli.key, model, effort, variant });
+
+    console.log(`\nPreview lane "${laneName}": ${JSON.stringify(entry)}`);
+    console.log('(Lanes live in ~/.config/delegate-skills/config.json so `review-pr.mjs` can use them when cloning any target repo.)');
+    if (await promptYesNo(`Save lane "${laneName}"?`, true)) {
+      const updatedLanes = upsertLaneViaDelegateSetup({ delegateConfigScript: configScript, laneName, laneEntry: entry });
+      console.log(`✓ Saved lane "${laneName}"`);
+      return { laneName, lanes: updatedLanes };
     }
-  } else {
-    console.log(`\nNo compatible read-only lanes available for ${roleLabel} — creating "${defaultName}".`);
-  }
 
-  const laneName = await promptInput(
-    `Lane name for ${roleLabel}`,
-    defaultName,
-    (v) => {
-      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v)) {
-        return 'must start with alphanumeric and use only A-Z, a-z, 0-9, ., _, -';
-      }
-      if (excludeLane && v === excludeLane) {
-        return `must be different from main lane "${excludeLane}"`;
-      }
-      return null;
+    if (!(await promptYesNo(`Re-pick ${roleLabel} lane instead?`, true))) {
+      throw new Error('Lane setup cancelled by user.');
     }
-  );
-
-  const cli = await selectOne({
-    title: `Choose reviewer CLI for "${laneName}"`,
-    options: clis.map((c) => ({
-      label: `${c.key} (${c.version || 'installed'}${c.authenticated === true ? ', logged in' : ''})`,
-      value: c,
-    })),
-  });
-
-  const model = cli.supports.includes('model') ? await pickModel(cli) : '';
-  const { effort, variant } = await pickDial(cli);
-  const entry = buildLaneEntry({ implementer: cli.key, model, effort, variant });
-
-  console.log(`\nPreview lane "${laneName}": ${JSON.stringify(entry)}`);
-  if (!(await promptYesNo('Write this lane to global delegate-skills config?', true))) {
-    throw new Error('Lane creation cancelled by user.');
   }
-  const updatedLanes = upsertLaneViaDelegateSetup({ delegateConfigScript: configScript, laneName, laneEntry: entry });
-  console.log(`✓ Saved lane "${laneName}"`);
-  return { laneName, lanes: updatedLanes };
 }
 
 function getGhLogin() {
