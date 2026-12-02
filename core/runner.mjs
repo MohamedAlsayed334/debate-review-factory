@@ -18,6 +18,7 @@ function killGroup(pid, signal) {
 
 /**
  * Spawn `review-pr.mjs` in its own process group so stale runs can be cancelled cleanly.
+ * Uses `process.execPath` so systemd/nvm environments always launch the right Node binary.
  * Returns `{ promise, cancel }`.
  */
 export function runReview({
@@ -28,7 +29,8 @@ export function runReview({
   env = {},
   dryRun = false,
   outDir = null,
-  timeoutSec = 2700,
+  stageTimeoutSec = 1800,
+  timeoutSec = 5400,
 }) {
   if (!script) {
     throw new Error('reviewScript path is not configured or installed (run `npm run bootstrap`)');
@@ -42,14 +44,17 @@ export function runReview({
     '--debate-lane',
     debateLane,
     '--timeout',
-    `${timeoutSec}s`,
+    `${stageTimeoutSec}s`,
   ];
   if (outDir) args.push('--out-dir', outDir);
   if (dryRun) args.push('--dry-run');
 
-  const child = spawn('node', args, {
+  const childEnv = { ...process.env, ...env };
+  delete childEnv.FACTORY_CONFIG;
+
+  const child = spawn(process.execPath, args, {
     detached: true,
-    env: { ...process.env, ...env },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
 

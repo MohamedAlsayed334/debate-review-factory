@@ -2,14 +2,57 @@
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
+import { loadConfig } from '../core/config.mjs';
 import { findSkillFile, resolveReviewScript } from '../core/skills.mjs';
 
-const args = new Set(process.argv.slice(2));
-const forceUpdate = args.has('--update');
-const checkOnly = args.has('--check-only');
+const PROBE_TIMEOUT_MS = 15_000;
+
+const HELP = `bootstrap — install required skills and verify tools/config on this machine
+
+Usage:
+  node bootstrap/install.mjs [--check-only] [--update] [--config <path>] [--help]
+
+Options:
+  --check-only      Verify installed skills, CLIs, and config without running \`npx skills add\`
+  --update          Re-install/update \`debate-review\` and \`delegate-skills\` globally
+  --config <path>   Validate a factory config file and its configured lanes (default: ./config/factory.config.json)
+  -h, --help        Show this help
+`;
+
+function parseArgs(argv) {
+  const opts = {
+    forceUpdate: false,
+    checkOnly: false,
+    configPath: process.env.FACTORY_CONFIG || path.resolve('config', 'factory.config.json'),
+  };
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--help' || arg === '-h') {
+      process.stdout.write(HELP);
+      process.exit(0);
+    } else if (arg === '--update') {
+      opts.forceUpdate = true;
+    } else if (arg === '--check-only') {
+      opts.checkOnly = true;
+    } else if (arg === '--config') {
+      if (i + 1 >= argv.length) {
+        console.error('missing value for --config');
+        process.exit(2);
+      }
+      opts.configPath = path.resolve(argv[++i]);
+    } else {
+      console.error(`unknown option: ${arg}`);
+      process.exit(2);
+    }
+  }
+  return opts;
+}
 
 function runOrThrow(cmd, cmdArgs, label) {
   const res = spawnSync(cmd, cmdArgs, { encoding: 'utf8', stdio: 'inherit' });
+  if (res.error) {
+    throw new Error(`${label} failed to launch: ${res.error.message}`);
+  }
   if (res.status !== 0) {
     throw new Error(`${label} failed with exit code ${res.status ?? 1}`);
   }
@@ -20,23 +63,26 @@ function checkNodeVersion() {
   if (major < 18) {
     throw new Error(`Node.js >= 18 required, found ${process.versions.node}`);
   }
-  console.log(`✓ Node.js ${process.versions.node}`);
+  console.log(`✓ Node.js ${process.versions.node} (${process.execPath})`);
 }
 
 function checkBinary(name, versionArgs = ['--version']) {
-  const res = spawnSync(name, versionArgs, { encoding: 'utf8' });
-  if (res.error || res.status !== 0) {
-    throw new Error(`Required tool "${name}" not found or failed`);
+  const res = spawnSync(name, versionArgs, { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
+  if (res.error) {
+    throw new Error(`Required tool "${name}" failed: ${res.error.message}`);
+  }
+  if (res.status !== 0) {
+    throw new Error(`Required tool "${name}" exited ${res.status}: ${(res.stderr || '').trim()}`);
   }
   const firstLine = (res.stdout || res.stderr || '').trim().split('\n')[0];
   console.log(`✓ ${name}: ${firstLine}`);
 }
 
-function ensureSkills() {
-  let reviewScript = resolveReviewScript(null);
+function ensureSkills({ forceUpdate, checkOnly, configuredReviewScript }) {
+  let reviewScript = resolveReviewScript(configuredReviewScript);
   let discoverScript = findSkillFile('delegate-setup', path.join('scripts', 'discover.mjs'));
 
-  if (!checkOnly && (forceUpdate || !reviewScript)) {
+  if (!checkOnly && !configuredReviewScript && (forceUpdate || !reviewScript)) {
     console.log('→ Installing debate-review skill (amElnagdy/review-skills)...');
     runOrThrow(
       'npx',
@@ -57,10 +103,10 @@ function ensureSkills() {
   }
 
   if (!reviewScript || !fs.existsSync(reviewScript)) {
-    throw new Error('debate-review/scripts/review-pr.mjs not found after install');
+    throw new Error('debate-review/scripts/review-pr.mjs not found');
   }
   if (!discoverScript || !fs.existsSync(discoverScript)) {
-    throw new Error('delegate-setup/scripts/discover.mjs not found after install');
+    throw new Error('delegate-setup/scripts/discover.mjs not found');
   }
 
   console.log(`✓ review-pr.mjs: ${reviewScript}`);
@@ -68,8 +114,21 @@ function ensureSkills() {
   return { reviewScript, discoverScript };
 }
 
-function summarizeCliAndLanes(discoverScript) {
-  const disc = spawnSync('node', [discoverScript], { encoding: 'utf8' });
+function loadConfiguredLanes() {
+  const configScript = findSkillFile('delegate-setup', path.join('scripts', 'config.mjs'));
+  if (!configScript) return {};
+  const cfg = spawnSync(process.execPath, [configScript, 'load'], { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
+  if (cfg.status !== 0 || !cfg.stdout) return {};
+  try {
+    const parsed = JSON.parse(cfg.stdout);
+    return parsed.lanes || {};
+  } catch {
+    return {};
+  }
+}
+
+function summarizeCliAndLanes(discoverScript, lanes) {
+  const disc = spawnSync(process.execPath, [discoverScript], { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
   if (disc.status === 0 && disc.stdout) {
     try {
       const report = JSON.parse(disc.stdout);
@@ -85,41 +144,58 @@ function summarizeCliAndLanes(discoverScript) {
     }
   }
 
-  const configScript = findSkillFile('delegate-setup', path.join('scripts', 'config.mjs'));
-  if (configScript) {
-    const cfg = spawnSync('node', [configScript, 'load'], { encoding: 'utf8' });
-    if (cfg.status === 0 && cfg.stdout) {
-      try {
-        const parsed = JSON.parse(cfg.stdout);
-        const lanes = Object.entries(parsed.lanes || {});
-        console.log(`\nConfigured delegate lanes (${lanes.length}):`);
-        if (lanes.length === 0) {
-          console.log('  (none yet — configure any two lanes via delegate-setup)');
-        } else {
-          for (const [name, lane] of lanes) {
-            console.log(`  - ${name}: ${lane.implementer}${lane.model ? ` (${lane.model})` : ''}`);
-          }
-        }
-      } catch {
-        // ignore
-      }
+  const entries = Object.entries(lanes);
+  console.log(`\nConfigured delegate lanes (${entries.length}):`);
+  if (entries.length === 0) {
+    console.log('  (none yet — configure any two lanes via delegate-setup)');
+  } else {
+    for (const [name, lane] of entries) {
+      console.log(`  - ${name}: ${lane.implementer}${lane.model ? ` (${lane.model})` : ''}`);
     }
   }
 
-  const ghAuth = spawnSync('gh', ['auth', 'status'], { encoding: 'utf8' });
+  const ghAuth = spawnSync('gh', ['auth', 'status'], { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
   if (ghAuth.status === 0) {
     console.log('\n✓ gh CLI is authenticated');
   } else {
-    console.log('\n! gh CLI is not logged in yet (run `gh auth login`, or configure GitHub App identity)');
+    console.log('\n! gh CLI is not logged in yet (run `gh auth login`)');
   }
 }
 
+function validateFactoryConfigAndLanes(configPath, loadedConfig, lanes) {
+  if (!loadedConfig) {
+    console.log(`\n! No config file at ${configPath} yet (copy config/factory.config.example.json to get started)`);
+    return;
+  }
+  const missingLanes = [];
+  for (const [profileName, profile] of Object.entries(loadedConfig.profiles)) {
+    if (!lanes[profile.mainLane]) missingLanes.push(`${profileName}.mainLane (${profile.mainLane})`);
+    if (!lanes[profile.debateLane]) missingLanes.push(`${profileName}.debateLane (${profile.debateLane})`);
+  }
+  if (missingLanes.length > 0) {
+    throw new Error(`Config references unconfigured delegate lane(s): ${missingLanes.join(', ')}`);
+  }
+  console.log(`✓ Config valid and all profile lanes exist (${configPath})`);
+}
+
 try {
+  const opts = parseArgs(process.argv.slice(2));
+  let loadedConfig = null;
+  if (fs.existsSync(opts.configPath)) {
+    loadedConfig = loadConfig(opts.configPath);
+  }
+
   checkNodeVersion();
   checkBinary('git');
   checkBinary('gh');
-  const { discoverScript } = ensureSkills();
-  summarizeCliAndLanes(discoverScript);
+  const { discoverScript } = ensureSkills({
+    forceUpdate: opts.forceUpdate,
+    checkOnly: opts.checkOnly,
+    configuredReviewScript: loadedConfig?.defaults?.reviewScript ?? null,
+  });
+  const lanes = loadConfiguredLanes();
+  summarizeCliAndLanes(discoverScript, lanes);
+  validateFactoryConfigAndLanes(opts.configPath, loadedConfig, lanes);
 } catch (err) {
   console.error(`bootstrap failed: ${err.message}`);
   process.exit(1);

@@ -15,7 +15,8 @@ function makeValidConfig() {
       dailyLimit: 10,
       debounceSec: 120,
       maxAttempts: 3,
-      reviewTimeoutSec: 2700,
+      stageTimeoutSec: 1800,
+      reviewTimeoutSec: 5400,
       onTooLarge: 'warn',
       commentOnTooLarge: true,
     },
@@ -50,7 +51,8 @@ test('valid config loads and resolves repo case-insensitively with overrides', (
   assert.ok(resolved);
   assert.equal(resolved.repo, 'Alice/My-Repo');
   assert.equal(resolved.limits.maxChangedFiles, 80);
-  assert.equal(resolved.limits.dailyLimit, 10);
+  assert.equal(resolved.limits.stageTimeoutSec, 1800);
+  assert.equal(resolved.limits.reviewTimeoutSec, 5400);
   assert.equal(resolved.onTooLarge, 'block');
   assert.equal(resolved.profile.mainLane, 'oc-model-a');
   assert.equal(resolved.profile.debateLane, 'oc-model-b');
@@ -59,7 +61,7 @@ test('valid config loads and resolves repo case-insensitively with overrides', (
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-test('config omits optional stateDir and reviewScript cleanly', () => {
+test('config resolves default stateDir cleanly for both config/ and root-level files', () => {
   const raw = {
     schemaVersion: 1,
     profiles: {
@@ -69,29 +71,37 @@ test('config omits optional stateDir and reviewScript cleanly', () => {
       'owner/repo': { profile: 'def', trigger: 'poll', authors: ['owner'] },
     },
   };
-  const cfg = validateConfig(raw, '/tmp/factory/config/factory.config.json');
-  assert.equal(cfg.defaults.stateDir, '/tmp/factory/state');
-  assert.equal(cfg.identity.mode, 'gh');
+  const cfgInConfigDir = validateConfig(raw, '/tmp/factory/config/factory.config.json');
+  assert.equal(cfgInConfigDir.defaults.stateDir, '/tmp/factory/state');
+
+  const cfgAtRoot = validateConfig(raw, '/tmp/factory/factory.config.json');
+  assert.equal(cfgAtRoot.defaults.stateDir, '/tmp/factory/state');
 });
 
-test('config validation rejects invalid fields with clear names', () => {
+test('config validation rejects invalid fields, dot segments, dangerous env, and unsupported identity', () => {
   const badCases = [
     ['schemaVersion', (c) => { c.schemaVersion = 2; }],
     ['defaults.reviewScript', (c) => { c.defaults.reviewScript = 'relative/review-pr.mjs'; }],
     ['defaults.stateDir', (c) => { c.defaults.stateDir = 'relative/state'; }],
     ['defaults.maxChangedFiles', (c) => { c.defaults.maxChangedFiles = 0; }],
     ['defaults.debounceSec', (c) => { c.defaults.debounceSec = 9999; }],
+    ['reviewTimeoutSec must be >=', (c) => { c.defaults.stageTimeoutSec = 3000; c.defaults.reviewTimeoutSec = 1000; }],
     ['Unknown key', (c) => { c.extraTop = true; }],
     ['Unknown key', (c) => { c.profiles['opencode-pair'].extra = 1; }],
     ['Invalid profile name', (c) => { c.profiles['Bad_Name'] = c.profiles['opencode-pair']; }],
     ['must be different', (c) => { c.profiles['opencode-pair'].debateLane = 'oc-model-a'; }],
-    ['secret', (c) => { c.profiles['opencode-pair'].env.MY_API_KEY = 'abc'; }],
-    ['secret', (c) => { c.profiles['opencode-pair'].env.GH_TOKEN = 'abc'; }],
+    ['blocked', (c) => { c.profiles['opencode-pair'].env.MY_API_KEY = 'abc'; }],
+    ['blocked', (c) => { c.profiles['opencode-pair'].env.GH_TOKEN = 'abc'; }],
+    ['blocked', (c) => { c.profiles['opencode-pair'].env.NODE_OPTIONS = '--inspect'; }],
+    ['blocked', (c) => { c.profiles['opencode-pair'].env.PATH = '/tmp/bin'; }],
+    ['blocked', (c) => { c.profiles['opencode-pair'].env.AWS_ACCESS_KEY_ID = 'AKIA'; }],
     ['unknown profile', (c) => { c.repos['Alice/My-Repo'].profile = 'nope'; }],
+    ['Invalid repo key', (c) => { c.repos['../evil'] = c.repos['Alice/My-Repo']; }],
+    ['Invalid repo key', (c) => { c.repos['owner/..'] = c.repos['Alice/My-Repo']; }],
     ['trigger', (c) => { c.repos['Alice/My-Repo'].trigger = 'webhook'; }],
     ['authors', (c) => { c.repos['Alice/My-Repo'].authors = []; }],
-    ['privateKeyPath', (c) => {
-      c.identity = { mode: 'github-app', appId: '1', installationId: '2', privateKeyPath: 'rel.pem' };
+    ['not supported yet', (c) => {
+      c.identity = { mode: 'github-app', appId: '1', installationId: '2', privateKeyPath: '/tmp/a.pem' };
     }],
   ];
 

@@ -41,54 +41,41 @@ test('summarizeReview parses final findings, empty review, and marker fallback',
   assert.throws(() => summarizeReview({}), /does not contain/);
 });
 
-test('decideStatus covers comment, block, too-large warn/block, gh vs github-app, failed, superseded', () => {
-  assert.equal(decideStatus({ outcome: 'superseded' }), null);
+test('decideStatus covers lifecycle outcomes, superseded safety, and independent onTooLarge', () => {
   assert.equal(decideStatus({ outcome: 'pending' }).state, 'pending');
   assert.equal(decideStatus({ outcome: 'failed' }).state, 'error');
 
+  const supGh = decideStatus({ outcome: 'superseded', identityMode: 'gh' });
+  assert.equal(supGh.state, 'error');
+  const supApp = decideStatus({ outcome: 'superseded', identityMode: 'github-app' });
+  assert.equal(supApp.checkRun.conclusion, 'cancelled');
+
+  const intGh = decideStatus({ outcome: 'interrupted', identityMode: 'gh' });
+  assert.equal(intGh.state, 'error');
+
+  assert.equal(decideStatus({ outcome: 'already-reviewed', identityMode: 'gh' }).state, 'success');
+  assert.equal(decideStatus({ outcome: 'already-reviewed', identityMode: 'github-app' }).checkRun.conclusion, 'neutral');
+
+  assert.equal(decideStatus({ outcome: 'done', counts: { p0: 0, p1: 0, p2: 2 }, onFindings: 'block' }).state, 'success');
+  assert.equal(decideStatus({ outcome: 'done', counts: { p0: 1, p1: 0, p2: 0 }, onFindings: 'block' }).state, 'failure');
+  assert.equal(decideStatus({ outcome: 'done', counts: { p0: 1, p1: 0, p2: 0 }, onFindings: 'comment' }).state, 'success');
+
+  // onTooLarge: block overrides even when onFindings is comment
   assert.equal(
-    decideStatus({ outcome: 'done', counts: { p0: 0, p1: 0, p2: 2 }, onFindings: 'block' }).state,
-    'success'
-  );
-  assert.equal(
-    decideStatus({ outcome: 'done', counts: { p0: 1, p1: 0, p2: 0 }, onFindings: 'block' }).state,
+    decideStatus({ outcome: 'too-large', onFindings: 'comment', onTooLarge: 'block', changedFiles: 220 }).state,
     'failure'
   );
   assert.equal(
-    decideStatus({ outcome: 'done', counts: { p0: 1, p1: 0, p2: 0 }, onFindings: 'comment' }).state,
+    decideStatus({ outcome: 'too-large', onFindings: 'block', onTooLarge: 'warn', identityMode: 'gh', changedFiles: 220 }).state,
     'success'
   );
-
-  const ghTooLargeWarn = decideStatus({
-    outcome: 'too-large',
-    onFindings: 'block',
-    onTooLarge: 'warn',
-    identityMode: 'gh',
-    changedFiles: 220,
-  });
-  assert.equal(ghTooLargeWarn.state, 'success');
-  assert.match(ghTooLargeWarn.description, /220 files/);
-
-  const appTooLargeWarn = decideStatus({
-    outcome: 'too-large',
-    onFindings: 'block',
-    onTooLarge: 'warn',
-    identityMode: 'github-app',
-    changedFiles: 220,
-  });
-  assert.equal(appTooLargeWarn.checkRun.conclusion, 'neutral');
-
-  const tooLargeBlock = decideStatus({
-    outcome: 'too-large',
-    onFindings: 'block',
-    onTooLarge: 'block',
-    identityMode: 'gh',
-    changedFiles: 220,
-  });
-  assert.equal(tooLargeBlock.state, 'failure');
+  assert.equal(
+    decideStatus({ outcome: 'too-large', onFindings: 'block', onTooLarge: 'warn', identityMode: 'github-app', changedFiles: 220 }).checkRun.conclusion,
+    'neutral'
+  );
 });
 
-test('setStatus and postTooLargeComment invoke gh with expected args and dedupe comments', async () => {
+test('setStatus updates check-runs by id and postTooLargeComment dedupes across pushes', async () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'drf-status-'));
   const logFile = path.join(dir, 'gh.log');
   const commentsFile = path.join(dir, 'comments.txt');
@@ -101,6 +88,10 @@ test('setStatus and postTooLargeComment invoke gh with expected args and dedupe 
 import fs from 'node:fs';
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n');
+if (args[0] === 'api' && args.includes('repos/o/r/check-runs')) {
+  process.stdout.write(JSON.stringify({ id: 987 }));
+  process.exit(0);
+}
 if (args[0] === 'api' && args[1]?.includes('/comments')) {
   process.stdout.write(fs.readFileSync(${JSON.stringify(commentsFile)}, 'utf8'));
   process.exit(0);
@@ -116,29 +107,33 @@ if (args[0] === 'pr' && args[1] === 'comment') {
   const env = { ...process.env, PATH: `${dir}:${process.env.PATH}` };
 
   try {
-    await setStatus({
+    const pending = await setStatus({
       repo: 'o/r',
       sha: 'abc1234',
-      decision: decideStatus({ outcome: 'done', counts: { p0: 0, p1: 1, p2: 0 }, onFindings: 'block' }),
-      identityMode: 'gh',
-      env,
-    });
-    await setStatus({
-      repo: 'o/r',
-      sha: 'abc1234',
-      decision: decideStatus({ outcome: 'too-large', onFindings: 'block', onTooLarge: 'warn', identityMode: 'github-app', changedFiles: 200 }),
+      decision: decideStatus({ outcome: 'pending', identityMode: 'github-app' }),
       identityMode: 'github-app',
       env,
     });
+    assert.equal(pending.ok, true);
+    assert.equal(pending.checkRunId, 987);
 
-    await postTooLargeComment({ repo: 'o/r', prNumber: 5, sha: 'abc1234', changedFiles: 200, maxChangedFiles: 150, env });
-    await postTooLargeComment({ repo: 'o/r', prNumber: 5, sha: 'abc1234', changedFiles: 200, maxChangedFiles: 150, env });
+    const updated = await setStatus({
+      repo: 'o/r',
+      sha: 'abc1234',
+      decision: decideStatus({ outcome: 'too-large', onTooLarge: 'warn', identityMode: 'github-app', changedFiles: 200 }),
+      identityMode: 'github-app',
+      checkRunId: pending.checkRunId,
+      env,
+    });
+    assert.equal(updated.ok, true);
+
+    assert.equal(await postTooLargeComment({ repo: 'o/r', prNumber: 5, changedFiles: 200, maxChangedFiles: 150, env }), true);
+    assert.equal(await postTooLargeComment({ repo: 'o/r', prNumber: 5, changedFiles: 205, maxChangedFiles: 150, env }), true);
 
     const calls = fs.readFileSync(logFile, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-    assert.ok(calls.some((a) => a.includes('repos/o/r/statuses/abc1234') && a.includes('state=failure')));
-    assert.ok(calls.some((a) => a.includes('repos/o/r/check-runs') && a.includes('conclusion=neutral')));
-    const commentCalls = calls.filter((a) => a[0] === 'pr' && a[1] === 'comment');
-    assert.equal(commentCalls.length, 1);
+    assert.ok(calls.some((a) => a.includes('POST') && a.includes('repos/o/r/check-runs')));
+    assert.ok(calls.some((a) => a.includes('PATCH') && a.includes('repos/o/r/check-runs/987') && a.includes('conclusion=neutral')));
+    assert.equal(calls.filter((a) => a[0] === 'pr' && a[1] === 'comment').length, 1);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

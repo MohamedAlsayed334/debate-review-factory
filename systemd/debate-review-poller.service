@@ -7,8 +7,13 @@ Wants=network-online.target
 Type=oneshot
 User=YOUR_USER
 WorkingDirectory=/home/YOUR_USER/debate-review-factory
+# If node/gh/opencode/agy live in nvm or ~/.local/bin, set PATH and absolute Node path below:
+Environment=PATH=/home/YOUR_USER/.local/bin:/home/YOUR_USER/.opencode/bin:/usr/local/bin:/usr/bin:/bin
 Environment=FACTORY_CONFIG=/home/YOUR_USER/debate-review-factory/config/factory.config.json
-ExecStart=/usr/bin/env node /home/YOUR_USER/debate-review-factory/poller/poll.mjs
+ExecStart=/usr/local/bin/node /home/YOUR_USER/debate-review-factory/poller/poll.mjs
+TimeoutStopSec=30
+NoNewPrivileges=true
+PrivateTmp=true
 StandardOutput=journal
 StandardError=journal
 

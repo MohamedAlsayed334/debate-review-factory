@@ -5,18 +5,18 @@ import { promisify } from 'node:util';
 import { resolveRepo } from './config.mjs';
 import { checkEligible } from './eligibility.mjs';
 import { runReview } from './runner.mjs';
-import { claim, countToday, readResult, release, writeResult } from './state.mjs';
+import { claim, countToday, prStateDir, readResult, release, writeResult } from './state.mjs';
 import { decideStatus, postTooLargeComment, setStatus, summarizeReview } from './status.mjs';
 
 const execFileAsync = promisify(execFile);
-
+const GH_TIMEOUT_MS = 30_000;
 const PR_FIELDS = 'number,url,headRefOid,isDraft,isCrossRepository,author,changedFiles,state';
 
 async function fetchPR(repo, prNumber, env) {
   const { stdout } = await execFileAsync(
     'gh',
     ['pr', 'view', String(prNumber), '--repo', repo, '--json', PR_FIELDS],
-    { env }
+    { env, timeout: GH_TIMEOUT_MS }
   );
   return JSON.parse(stdout);
 }
@@ -30,8 +30,19 @@ function isTriggerAllowed(configured, source) {
   return configured === source;
 }
 
-function repoSlug(repo) {
-  return repo.replace(/\//g, '__');
+function assertValidReviewScript(script) {
+  if (!script) {
+    throw new Error('reviewScript is not configured or installed (run `npm run bootstrap`)');
+  }
+  let stat;
+  try {
+    stat = fs.statSync(script);
+  } catch (err) {
+    throw new Error(`reviewScript not found at ${script}: ${err.message}`);
+  }
+  if (!stat.isFile()) {
+    throw new Error(`reviewScript path is not a file: ${script}`);
+  }
 }
 
 function safeReadRunJson(outDir) {
@@ -39,6 +50,200 @@ function safeReadRunJson(outDir) {
     return JSON.parse(fs.readFileSync(path.join(outDir, 'run.json'), 'utf8'));
   } catch {
     return null;
+  }
+}
+
+function buildDecisionFromStored({ existing, repoCfg }) {
+  const identityMode = repoCfg.identity.mode;
+  if (existing.status === 'done' && existing.reason === 'already-reviewed') {
+    return decideStatus({ outcome: 'already-reviewed', identityMode });
+  }
+  if (existing.status === 'done') {
+    return decideStatus({
+      outcome: 'done',
+      counts: existing.counts,
+      onFindings: repoCfg.profile.onFindings,
+      identityMode,
+    });
+  }
+  if (existing.status === 'skipped' && existing.reason === 'too-large') {
+    return decideStatus({
+      outcome: 'too-large',
+      onFindings: repoCfg.profile.onFindings,
+      onTooLarge: repoCfg.onTooLarge,
+      identityMode,
+      changedFiles: existing.changedFiles ?? 0,
+    });
+  }
+  if (existing.status === 'failed' && (existing.attempts ?? 0) >= repoCfg.limits.maxAttempts) {
+    return decideStatus({ outcome: 'failed', identityMode });
+  }
+  return null;
+}
+
+async function reconcileOutbox({ existing, repoCfg, canonicalRepo, prNumber, headSha, ghEnv, log }) {
+  if (!existing) return;
+  let updated = { ...existing };
+  let changed = false;
+
+  if (updated.statusPosted === false) {
+    const decision = buildDecisionFromStored({ existing: updated, repoCfg });
+    if (decision) {
+      const res = await setStatus({
+        repo: canonicalRepo,
+        sha: headSha,
+        decision,
+        identityMode: repoCfg.identity.mode,
+        env: ghEnv,
+        log,
+      });
+      if (res.ok) {
+        updated.statusPosted = true;
+        changed = true;
+      }
+    }
+  }
+
+  if (updated.status === 'skipped' && updated.reason === 'too-large' && updated.commentPosted === false && repoCfg.commentOnTooLarge) {
+    const ok = await postTooLargeComment({
+      repo: canonicalRepo,
+      prNumber,
+      changedFiles: updated.changedFiles ?? 0,
+      maxChangedFiles: repoCfg.limits.maxChangedFiles,
+      env: ghEnv,
+      log,
+    });
+    if (ok) {
+      updated.commentPosted = true;
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, updated);
+  }
+}
+
+async function handleTooLarge({ pr, repoCfg, canonicalRepo, prNumber, headSha, dryRun, existing, ghEnv, log }) {
+  if (dryRun) {
+    log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: skipped (too-large)`);
+    return { outcome: 'skipped', reason: 'too-large' };
+  }
+
+  if (existing?.status === 'skipped' && existing.reason === 'too-large') {
+    await reconcileOutbox({ existing, repoCfg, canonicalRepo, prNumber, headSha, ghEnv, log });
+    return { outcome: 'already-handled' };
+  }
+
+  const record = {
+    status: 'skipped',
+    attempts: 0,
+    reason: 'too-large',
+    changedFiles: pr.changedFiles ?? 0,
+    startedAt: new Date().toISOString(),
+    statusPosted: false,
+    commentPosted: !repoCfg.commentOnTooLarge,
+  };
+  writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, record);
+
+  const decision = decideStatus({
+    outcome: 'too-large',
+    onFindings: repoCfg.profile.onFindings,
+    onTooLarge: repoCfg.onTooLarge,
+    identityMode: repoCfg.identity.mode,
+    changedFiles: pr.changedFiles ?? 0,
+  });
+  const statusRes = await setStatus({
+    repo: canonicalRepo,
+    sha: headSha,
+    decision,
+    identityMode: repoCfg.identity.mode,
+    env: ghEnv,
+    log,
+  });
+  if (statusRes.ok) record.statusPosted = true;
+
+  if (repoCfg.commentOnTooLarge) {
+    const commentOk = await postTooLargeComment({
+      repo: canonicalRepo,
+      prNumber,
+      changedFiles: pr.changedFiles ?? 0,
+      maxChangedFiles: repoCfg.limits.maxChangedFiles,
+      env: ghEnv,
+      log,
+    });
+    if (commentOk) record.commentPosted = true;
+  }
+
+  writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, record);
+  log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: skipped (too-large)`);
+  return { outcome: 'skipped', reason: 'too-large' };
+}
+
+async function preCheckPR({ pr, repoCfg, canonicalRepo, prNumber, dryRun, ghEnv, log }) {
+  if (pr.state !== 'OPEN') {
+    return { done: true, result: { outcome: 'closed' } };
+  }
+
+  const headSha = pr.headRefOid;
+  const existing = readResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, log);
+
+  if (
+    existing?.status === 'done'
+    || (existing?.status === 'failed' && (existing.attempts ?? 0) >= repoCfg.limits.maxAttempts)
+  ) {
+    if (!dryRun) {
+      await reconcileOutbox({ existing, repoCfg, canonicalRepo, prNumber, headSha, ghEnv, log });
+    }
+    return { done: true, result: { outcome: 'already-handled' } };
+  }
+
+  const elig = checkEligible(pr, repoCfg);
+  if (!elig.ok) {
+    if (elig.reason === 'too-large') {
+      const result = await handleTooLarge({ pr, repoCfg, canonicalRepo, prNumber, headSha, dryRun, existing, ghEnv, log });
+      return { done: true, result };
+    }
+    // Transient skips (draft, fork, author-not-allowed) are never cached as terminal.
+    log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: skipped (${elig.reason})`);
+    return { done: true, result: { outcome: 'skipped', reason: elig.reason } };
+  }
+
+  if (!dryRun && countToday(repoCfg.stateDir, canonicalRepo) >= repoCfg.limits.dailyLimit) {
+    log(`${canonicalRepo}#${prNumber}: daily limit (${repoCfg.limits.dailyLimit}) reached`);
+    return { done: true, result: { outcome: 'daily-limit' } };
+  }
+
+  const prevAttempts = existing?.status === 'failed' ? (existing.attempts ?? 0) : 0;
+  return { done: false, headSha, prevAttempts };
+}
+
+async function debouncePR({ initialPr, canonicalRepo, prNumber, debounceSec, ghEnv, sleep }) {
+  let pr = initialPr;
+  if (debounceSec <= 0) return pr;
+
+  for (let i = 0; i < 5; i += 1) {
+    const prevSha = pr.headRefOid;
+    await sleep(debounceSec * 1000);
+    pr = await fetchPR(canonicalRepo, prNumber, ghEnv);
+    if (pr.state !== 'OPEN' || pr.headRefOid === prevSha) break;
+  }
+  return pr;
+}
+
+async function publishWithOutbox({ stateDir, canonicalRepo, prNumber, headSha, record, decision, identityMode, checkRunId, ghEnv, log }) {
+  writeResult(stateDir, canonicalRepo, prNumber, headSha, { ...record, statusPosted: false });
+  const statusRes = await setStatus({
+    repo: canonicalRepo,
+    sha: headSha,
+    decision,
+    identityMode,
+    checkRunId,
+    env: ghEnv,
+    log,
+  });
+  if (statusRes.ok) {
+    writeResult(stateDir, canonicalRepo, prNumber, headSha, { ...record, statusPosted: true });
   }
 }
 
@@ -67,100 +272,52 @@ export async function reviewIfEligible({
     return { outcome: 'trigger-mismatch' };
   }
 
+  assertValidReviewScript(repoCfg.reviewScript);
+
   const ghEnv = authEnv ? { ...process.env, ...authEnv } : process.env;
   const canonicalRepo = repoCfg.repo;
   const identityMode = repoCfg.identity.mode;
 
   let pr = await fetchPR(canonicalRepo, prNumber, ghEnv);
-  if (pr.state !== 'OPEN') {
-    return { outcome: 'closed' };
-  }
+  let check = await preCheckPR({ pr, repoCfg, canonicalRepo, prNumber, dryRun, ghEnv, log });
+  if (check.done) return check.result;
 
-  // Debounce loop: wait for quiet period after pushes before claiming.
   if (!dryRun && repoCfg.limits.debounceSec > 0) {
-    for (let i = 0; i < 5; i += 1) {
-      const prevSha = pr.headRefOid;
-      await sleep(repoCfg.limits.debounceSec * 1000);
-      pr = await fetchPR(canonicalRepo, prNumber, ghEnv);
-      if (pr.state !== 'OPEN') return { outcome: 'closed' };
-      if (pr.headRefOid === prevSha) break;
-    }
+    pr = await debouncePR({
+      initialPr: pr,
+      canonicalRepo,
+      prNumber,
+      debounceSec: repoCfg.limits.debounceSec,
+      ghEnv,
+      sleep,
+    });
+    check = await preCheckPR({ pr, repoCfg, canonicalRepo, prNumber, dryRun, ghEnv, log });
+    if (check.done) return check.result;
   }
 
-  const headSha = pr.headRefOid;
-  const existing = readResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha);
-  if (
-    existing?.status === 'done'
-    || existing?.status === 'skipped'
-    || (existing?.status === 'failed' && (existing.attempts ?? 0) >= repoCfg.limits.maxAttempts)
-  ) {
-    return { outcome: 'already-handled' };
-  }
-
-  const elig = checkEligible(pr, repoCfg);
-  if (!elig.ok) {
-    const startedAt = new Date().toISOString();
-    if (!dryRun) {
-      writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, {
-        status: 'skipped',
-        attempts: 0,
-        reason: elig.reason,
-        startedAt,
-      });
-      if (elig.reason === 'too-large') {
-        const decision = decideStatus({
-          outcome: 'too-large',
-          onFindings: repoCfg.profile.onFindings,
-          onTooLarge: repoCfg.onTooLarge,
-          identityMode,
-          changedFiles: pr.changedFiles ?? 0,
-        });
-        await setStatus({ repo: canonicalRepo, sha: headSha, decision, identityMode, env: ghEnv, log });
-        if (repoCfg.commentOnTooLarge) {
-          await postTooLargeComment({
-            repo: canonicalRepo,
-            prNumber,
-            sha: headSha,
-            changedFiles: pr.changedFiles ?? 0,
-            maxChangedFiles: repoCfg.limits.maxChangedFiles,
-            env: ghEnv,
-            log,
-          });
-        }
-      }
-    }
-    log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: skipped (${elig.reason})`);
-    return { outcome: 'skipped', reason: elig.reason };
-  }
-
-  // Check daily limit before taking a claim (avoids off-by-one from our own active claim).
-  if (!dryRun && countToday(repoCfg.stateDir, canonicalRepo) >= repoCfg.limits.dailyLimit) {
-    log(`${canonicalRepo}#${prNumber}: daily limit (${repoCfg.limits.dailyLimit}) reached`);
-    return { outcome: 'daily-limit' };
-  }
-
-  const startedAt = new Date().toISOString();
-  if (!claim(repoCfg.stateDir, canonicalRepo, prNumber, headSha, source)) {
+  const { headSha, prevAttempts } = check;
+  const claimInfo = claim(repoCfg.stateDir, canonicalRepo, prNumber, headSha, source, repoCfg.limits.maxAttempts);
+  if (!claimInfo) {
     return { outcome: 'claimed-elsewhere' };
   }
 
-  const prevAttempts = existing?.status === 'failed' ? (existing.attempts ?? 0) : 0;
+  const { token, startedAt } = claimInfo;
   let activeCancel = null;
   let superseded = false;
-  let shuttingDown = false;
+  let interrupted = false;
+  let watchTimer = null;
+  let checkRunId = null;
 
   const onSignal = () => {
-    shuttingDown = true;
+    interrupted = true;
     if (activeCancel) activeCancel();
-    release(repoCfg.stateDir, canonicalRepo, prNumber, headSha);
   };
   process.once('SIGINT', onSignal);
   process.once('SIGTERM', onSignal);
 
-  let watchTimer = null;
   try {
     if (!dryRun) {
-      await setStatus({
+      const pendingRes = await setStatus({
         repo: canonicalRepo,
         sha: headSha,
         decision: decideStatus({ outcome: 'pending', identityMode }),
@@ -168,9 +325,10 @@ export async function reviewIfEligible({
         env: ghEnv,
         log,
       });
+      if (pendingRes.checkRunId) checkRunId = pendingRes.checkRunId;
     }
 
-    const outDir = path.join(repoCfg.stateDir, repoSlug(canonicalRepo), String(prNumber), `${headSha}.run`);
+    const outDir = path.join(prStateDir(repoCfg.stateDir, canonicalRepo, prNumber), `${headSha}.run`);
     const childEnv = { ...repoCfg.profile.env, ...(authEnv ?? {}) };
 
     const { promise, cancel } = runReview({
@@ -181,6 +339,7 @@ export async function reviewIfEligible({
       env: childEnv,
       dryRun,
       outDir,
+      stageTimeoutSec: repoCfg.limits.stageTimeoutSec,
       timeoutSec: repoCfg.limits.reviewTimeoutSec,
     });
     activeCancel = cancel;
@@ -188,11 +347,11 @@ export async function reviewIfEligible({
     if (!dryRun && watchIntervalMs > 0) {
       let checkingHead = false;
       watchTimer = setInterval(async () => {
-        if (checkingHead || superseded || shuttingDown) return;
+        if (checkingHead || superseded || interrupted) return;
         checkingHead = true;
         try {
           const latest = await fetchPR(canonicalRepo, prNumber, ghEnv);
-          if (latest.headRefOid && latest.headRefOid !== headSha) {
+          if (latest.headRefOid !== headSha || latest.state !== 'OPEN' || latest.isDraft) {
             superseded = true;
             cancel();
           }
@@ -208,18 +367,35 @@ export async function reviewIfEligible({
     const runRes = await promise;
     if (watchTimer) clearInterval(watchTimer);
 
-    if (shuttingDown) {
+    if (interrupted) {
+      if (!dryRun) {
+        await setStatus({
+          repo: canonicalRepo,
+          sha: headSha,
+          decision: decideStatus({ outcome: 'interrupted', identityMode }),
+          identityMode,
+          checkRunId,
+          env: ghEnv,
+          log,
+        });
+      }
       return { outcome: 'interrupted' };
     }
 
     if (superseded) {
-      writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, {
-        status: 'superseded',
-        attempts: prevAttempts,
-        reason: 'head-changed',
-        startedAt,
+      await publishWithOutbox({
+        stateDir: repoCfg.stateDir,
+        canonicalRepo,
+        prNumber,
+        headSha,
+        record: { status: 'superseded', attempts: prevAttempts, reason: 'head-changed', startedAt },
+        decision: decideStatus({ outcome: 'superseded', identityMode }),
+        identityMode,
+        checkRunId,
+        ghEnv,
+        log,
       });
-      log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: superseded by new commit`);
+      log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: superseded`);
       return { outcome: 'superseded' };
     }
 
@@ -235,38 +411,49 @@ export async function reviewIfEligible({
 
     if (runRes.exitCode === 0) {
       const runJson = safeReadRunJson(outDir);
+      if (runJson?.pr?.head && runJson.pr.head !== headSha) {
+        await publishWithOutbox({
+          stateDir: repoCfg.stateDir,
+          canonicalRepo,
+          prNumber,
+          headSha,
+          record: { status: 'superseded', attempts: prevAttempts, reason: 'head-mismatch', startedAt },
+          decision: decideStatus({ outcome: 'superseded', identityMode }),
+          identityMode,
+          checkRunId,
+          ghEnv,
+          log,
+        });
+        log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: superseded (reviewed head moved)`);
+        return { outcome: 'superseded' };
+      }
+
       let counts;
       try {
         counts = summarizeReview(runJson);
       } catch (err) {
         const attempts = prevAttempts + 1;
-        writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, {
-          status: 'failed',
-          attempts,
-          reason: `invalid-run-json: ${err.message}`,
-          startedAt,
-        });
-        await setStatus({
-          repo: canonicalRepo,
-          sha: headSha,
+        await publishWithOutbox({
+          stateDir: repoCfg.stateDir,
+          canonicalRepo,
+          prNumber,
+          headSha,
+          record: { status: 'failed', attempts, reason: `invalid-run-json: ${err.message}`, startedAt },
           decision: decideStatus({ outcome: 'failed', identityMode }),
           identityMode,
-          env: ghEnv,
+          checkRunId,
+          ghEnv,
           log,
         });
         return { outcome: 'failed', reason: 'invalid-run-json', attempts };
       }
 
-      writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, {
-        status: 'done',
-        attempts: prevAttempts + 1,
-        reason: 'reviewed',
-        counts,
-        startedAt,
-      });
-      await setStatus({
-        repo: canonicalRepo,
-        sha: headSha,
+      await publishWithOutbox({
+        stateDir: repoCfg.stateDir,
+        canonicalRepo,
+        prNumber,
+        headSha,
+        record: { status: 'done', attempts: prevAttempts + 1, reason: 'reviewed', counts, startedAt },
         decision: decideStatus({
           outcome: 'done',
           counts,
@@ -274,7 +461,8 @@ export async function reviewIfEligible({
           identityMode,
         }),
         identityMode,
-        env: ghEnv,
+        checkRunId,
+        ghEnv,
         log,
       });
       log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: done (P0=${counts.p0} P1=${counts.p1} P2=${counts.p2})`);
@@ -282,11 +470,17 @@ export async function reviewIfEligible({
     }
 
     if (runRes.exitCode === 3) {
-      writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, {
-        status: 'done',
-        attempts: prevAttempts + 1,
-        reason: 'already-reviewed',
-        startedAt,
+      await publishWithOutbox({
+        stateDir: repoCfg.stateDir,
+        canonicalRepo,
+        prNumber,
+        headSha,
+        record: { status: 'done', attempts: prevAttempts + 1, reason: 'already-reviewed', startedAt },
+        decision: decideStatus({ outcome: 'already-reviewed', identityMode }),
+        identityMode,
+        checkRunId,
+        ghEnv,
+        log,
       });
       log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: already reviewed`);
       return { outcome: 'done', reason: 'already-reviewed' };
@@ -294,20 +488,27 @@ export async function reviewIfEligible({
 
     const attempts = prevAttempts + 1;
     const reason = runRes.timedOut ? 'timeout' : `exit-${runRes.exitCode}`;
-    writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, {
+    const record = {
       status: 'failed',
       attempts,
       reason,
       stderrTail: runRes.stderrTail,
       startedAt,
-    });
+      statusPosted: attempts < repoCfg.limits.maxAttempts,
+    };
+    writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, record);
+
     if (attempts >= repoCfg.limits.maxAttempts) {
-      await setStatus({
-        repo: canonicalRepo,
-        sha: headSha,
+      await publishWithOutbox({
+        stateDir: repoCfg.stateDir,
+        canonicalRepo,
+        prNumber,
+        headSha,
+        record,
         decision: decideStatus({ outcome: 'failed', identityMode }),
         identityMode,
-        env: ghEnv,
+        checkRunId,
+        ghEnv,
         log,
       });
     }
@@ -317,6 +518,6 @@ export async function reviewIfEligible({
     if (watchTimer) clearInterval(watchTimer);
     process.removeListener('SIGINT', onSignal);
     process.removeListener('SIGTERM', onSignal);
-    release(repoCfg.stateDir, canonicalRepo, prNumber, headSha);
+    release(repoCfg.stateDir, canonicalRepo, prNumber, headSha, token, log);
   }
 }

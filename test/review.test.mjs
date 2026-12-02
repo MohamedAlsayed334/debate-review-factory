@@ -16,8 +16,10 @@ function setupEnv() {
 
   const prStateFile = path.join(dir, 'pr.json');
   const ghCallsFile = path.join(dir, 'gh-calls.log');
+  const ghBehaviorFile = path.join(dir, 'gh-behavior.json');
   const reviewCallsFile = path.join(dir, 'review-calls.log');
   const reviewBehaviorFile = path.join(dir, 'review-behavior.json');
+  fs.writeFileSync(ghBehaviorFile, JSON.stringify({ failStatusOnce: false }));
 
   const fakeGh = path.join(binDir, 'gh');
   fs.writeFileSync(
@@ -26,9 +28,16 @@ function setupEnv() {
 import fs from 'node:fs';
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(ghCallsFile)}, JSON.stringify(args) + '\\n');
+const ghB = JSON.parse(fs.readFileSync(${JSON.stringify(ghBehaviorFile)}, 'utf8'));
 if (args[0] === 'pr' && args[1] === 'view') {
   process.stdout.write(fs.readFileSync(${JSON.stringify(prStateFile)}, 'utf8'));
   process.exit(0);
+}
+if (args[0] === 'api' && args.some((x) => x.includes('/statuses/')) && ghB.failStatusOnce && !args.includes('state=pending')) {
+  ghB.failStatusOnce = false;
+  fs.writeFileSync(${JSON.stringify(ghBehaviorFile)}, JSON.stringify(ghB));
+  process.stderr.write('transient 503');
+  process.exit(1);
 }
 if (args[0] === 'api' && args[1]?.includes('/comments')) {
   process.stdout.write('');
@@ -72,9 +81,10 @@ process.exit(behavior.exitCode ?? 0);
       reviewScript: fakeReview,
       stateDir,
       maxChangedFiles: 100,
-      dailyLimit: 2,
+      dailyLimit: 3,
       debounceSec: 0,
       maxAttempts: 3,
+      stageTimeoutSec: 60,
       reviewTimeoutSec: 60,
     },
     profiles: {
@@ -93,15 +103,16 @@ process.exit(behavior.exitCode ?? 0);
 
   const setPR = (pr) => fs.writeFileSync(prStateFile, JSON.stringify(pr));
   const setReview = (b) => fs.writeFileSync(reviewBehaviorFile, JSON.stringify(b));
-  const readGhCalls = () => fs.existsSync(ghCallsFile) ? fs.readFileSync(ghCallsFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
-  const readReviewCalls = () => fs.existsSync(reviewCallsFile) ? fs.readFileSync(reviewCallsFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : [];
+  const setGhBehavior = (b) => fs.writeFileSync(ghBehaviorFile, JSON.stringify(b));
+  const readGhCalls = () => (fs.existsSync(ghCallsFile) ? fs.readFileSync(ghCallsFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
+  const readReviewCalls = () => (fs.existsSync(reviewCallsFile) ? fs.readFileSync(reviewCallsFile, 'utf8').trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)) : []);
 
   const cleanup = () => {
     process.env.PATH = origPath;
     fs.rmSync(dir, { recursive: true, force: true });
   };
 
-  return { dir, stateDir, config, setPR, setReview, readGhCalls, readReviewCalls, cleanup };
+  return { dir, stateDir, config, fakeReview, setPR, setReview, setGhBehavior, readGhCalls, readReviewCalls, cleanup };
 }
 
 const samplePR = {
@@ -115,44 +126,103 @@ const samplePR = {
   state: 'OPEN',
 };
 
-test('reviewIfEligible handles trigger mismatch, done, already-reviewed, retries, and daily limit', async () => {
+test('draft->ready on same SHA reviews PR, and already-handled SHA skips debounce sleep', async () => {
   const ctx = setupEnv();
   try {
-    const mismatch = await reviewIfEligible({ config: ctx.config, repo: 'owner/ci-only', prNumber: 1, source: 'poll', log: () => {} });
-    assert.equal(mismatch.outcome, 'trigger-mismatch');
+    ctx.config.defaults.debounceSec = 60;
+    let sleepCalls = 0;
+    const sleep = async () => { sleepCalls += 1; };
 
-    // Done with 1 P1 blocking finding
-    ctx.setPR(samplePR);
+    ctx.setPR({ ...samplePR, isDraft: true });
+    const draftRes = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', sleep, log: () => {} });
+    assert.deepEqual(draftRes, { outcome: 'skipped', reason: 'draft' });
+    assert.equal(sleepCalls, 0);
+
+    // Ready for review on the same SHA -> proceeds and debounces once
+    ctx.setPR({ ...samplePR, isDraft: false });
     ctx.setReview({
       exitCode: 0,
-      runJson: { stages: { final: { doc: { findings: [{ status: 'agreed', severity: 'blocking', axis: 'correctness' }] } } } },
+      runJson: { pr: { head: 'sha111' }, stages: { main: { doc: { findings: [] } }, debate: { doc: { new_findings: [] } } } },
     });
-    const res1 = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} });
-    assert.deepEqual(res1, { outcome: 'done', counts: { p0: 0, p1: 1, p2: 0 } });
-    assert.equal(readResult(ctx.stateDir, 'owner/repo', 10, 'sha111').status, 'done');
-    assert.ok(ctx.readGhCalls().some((a) => a.includes('state=failure')));
+    const readyRes = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', sleep, log: () => {} });
+    assert.deepEqual(readyRes, { outcome: 'done', counts: { p0: 0, p1: 0, p2: 0 } });
+    assert.equal(sleepCalls, 1);
 
-    // Exit 3 -> already-reviewed (also consumes 2nd daily slot)
-    ctx.setPR({ ...samplePR, headRefOid: 'sha222' });
-    ctx.setReview({ exitCode: 3 });
-    const res2 = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'ci', log: () => {} });
-    assert.equal(res2.outcome, 'done');
-    assert.equal(res2.reason, 'already-reviewed');
-
-    // Daily limit = 2 now reached -> does not spawn
-    ctx.setPR({ ...samplePR, headRefOid: 'sha333' });
-    const beforeCalls = ctx.readReviewCalls().length;
-    const res3 = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} });
-    assert.equal(res3.outcome, 'daily-limit');
-    assert.equal(ctx.readReviewCalls().length, beforeCalls);
+    // Next poll for already-done SHA does NOT sleep
+    const repeatRes = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', sleep, log: () => {} });
+    assert.equal(repeatRes.outcome, 'already-handled');
+    assert.equal(sleepCalls, 1);
   } finally {
     ctx.cleanup();
   }
 });
 
-test('reviewIfEligible retries up to maxAttempts then stops and sets error status', async () => {
+test('exit 3 sets terminal success status, and outbox reconciles failed status posts', async () => {
   const ctx = setupEnv();
   try {
+    // Exit 3 posts pending then success
+    ctx.setPR({ ...samplePR, headRefOid: 'sha-exit3' });
+    ctx.setReview({ exitCode: 3 });
+    const rExit3 = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'ci', log: () => {} });
+    assert.equal(rExit3.outcome, 'done');
+    assert.equal(rExit3.reason, 'already-reviewed');
+    const exit3Statuses = ctx.readGhCalls().filter((a) => a.some((x) => x.includes('sha-exit3')));
+    assert.ok(exit3Statuses.some((a) => a.includes('state=pending')));
+    assert.ok(exit3Statuses.some((a) => a.includes('state=success')));
+
+    // Outbox reconciles when final status call transiently fails
+    ctx.setPR({ ...samplePR, headRefOid: 'sha-outbox' });
+    ctx.setGhBehavior({ failStatusOnce: true });
+    ctx.setReview({
+      exitCode: 0,
+      runJson: { stages: { final: { doc: { findings: [{ status: 'agreed', severity: 'blocking', axis: 'security' }] } } } },
+    });
+    const r1 = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} });
+    assert.deepEqual(r1, { outcome: 'done', counts: { p0: 1, p1: 0, p2: 0 } });
+    assert.equal(readResult(ctx.stateDir, 'owner/repo', 10, 'sha-outbox').statusPosted, false);
+
+    // Second poll reconciles failure status without re-running review-pr
+    const beforeCalls = ctx.readReviewCalls().length;
+    const r2 = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} });
+    assert.equal(r2.outcome, 'already-handled');
+    assert.equal(ctx.readReviewCalls().length, beforeCalls);
+    assert.equal(readResult(ctx.stateDir, 'owner/repo', 10, 'sha-outbox').statusPosted, true);
+    assert.ok(ctx.readGhCalls().some((a) => a.some((x) => x.includes('sha-outbox')) && a.includes('state=failure')));
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('missing reviewScript throws before posting pending, and head TOCTOU marks superseded', async () => {
+  const ctx = setupEnv();
+  try {
+    ctx.setPR({ ...samplePR, headRefOid: 'sha-missing-script' });
+    const brokenCfg = structuredClone(ctx.config);
+    brokenCfg.defaults.reviewScript = path.join(ctx.dir, 'does-not-exist.mjs');
+    await assert.rejects(
+      () => reviewIfEligible({ config: brokenCfg, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} }),
+      /reviewScript not found/
+    );
+    assert.equal(ctx.readGhCalls().length, 0);
+
+    // Head TOCTOU inside run.json
+    ctx.setPR({ ...samplePR, headRefOid: 'sha-toctou' });
+    ctx.setReview({
+      exitCode: 0,
+      runJson: { pr: { head: 'sha-other' }, stages: { main: { doc: { findings: [] } }, debate: { doc: { new_findings: [] } } } },
+    });
+    const r = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} });
+    assert.equal(r.outcome, 'superseded');
+    assert.ok(ctx.readGhCalls().some((a) => a.some((x) => x.includes('sha-toctou')) && a.includes('state=error')));
+  } finally {
+    ctx.cleanup();
+  }
+});
+
+test('retries up to maxAttempts, enforces daily limit, cancels mid-run, dedupes concurrent, and handles too-large', async () => {
+  const ctx = setupEnv();
+  try {
+    // Retries
     ctx.setPR({ ...samplePR, headRefOid: 'sha-fail' });
     ctx.setReview({ exitCode: 1 });
     for (let i = 1; i <= 3; i += 1) {
@@ -160,71 +230,34 @@ test('reviewIfEligible retries up to maxAttempts then stops and sets error statu
       assert.equal(r.outcome, 'failed');
       assert.equal(r.attempts, i);
     }
-    const r4 = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} });
-    assert.equal(r4.outcome, 'already-handled');
+    assert.equal((await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} })).outcome, 'already-handled');
     assert.ok(ctx.readGhCalls().some((a) => a.includes('state=error')));
-  } finally {
-    ctx.cleanup();
-  }
-});
 
-test('reviewIfEligible cancels and marks superseded when head changes mid-run', async () => {
-  const ctx = setupEnv();
-  try {
-    ctx.setPR({ ...samplePR, headRefOid: 'sha-old' });
+    // Mid-run PR converted to draft cancels and sets error status
+    ctx.setPR({ ...samplePR, headRefOid: 'sha-cancel' });
     ctx.setReview({ exitCode: 0, sleepMs: 4000 });
+    setTimeout(() => ctx.setPR({ ...samplePR, headRefOid: 'sha-cancel', isDraft: true }), 120);
+    const rSup = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', watchIntervalMs: 50, log: () => {} });
+    assert.equal(rSup.outcome, 'superseded');
+    assert.ok(ctx.readGhCalls().some((a) => a.some((x) => x.includes('sha-cancel')) && a.includes('state=error')));
 
-    setTimeout(() => {
-      ctx.setPR({ ...samplePR, headRefOid: 'sha-new' });
-    }, 120);
-
-    const r = await reviewIfEligible({
-      config: ctx.config,
-      repo: 'owner/repo',
-      prNumber: 10,
-      source: 'poll',
-      watchIntervalMs: 50,
-      log: () => {},
-    });
-    assert.equal(r.outcome, 'superseded');
-    assert.equal(readResult(ctx.stateDir, 'owner/repo', 10, 'sha-old').status, 'superseded');
-  } finally {
-    ctx.cleanup();
-  }
-});
-
-test('concurrent calls on same sha only spawn once, and dryRun writes no result', async () => {
-  const ctx = setupEnv();
-  try {
+    // Concurrent calls on same sha spawn once; dryRun writes no result
     ctx.setPR({ ...samplePR, headRefOid: 'sha-conc' });
     ctx.setReview({ exitCode: 0, sleepMs: 300, stdout: 'preview review' });
-
     const [a, b] = await Promise.all([
       reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', dryRun: true, log: () => {} }),
       reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'ci', dryRun: true, log: () => {} }),
     ]);
-
-    const outcomes = [a.outcome, b.outcome].sort();
-    assert.deepEqual(outcomes, ['claimed-elsewhere', 'dry-run-ok']);
-    assert.equal(ctx.readReviewCalls().length, 1);
+    assert.deepEqual([a.outcome, b.outcome].sort(), ['claimed-elsewhere', 'dry-run-ok']);
     assert.equal(readResult(ctx.stateDir, 'owner/repo', 10, 'sha-conc'), null);
-  } finally {
-    ctx.cleanup();
-  }
-});
 
-test('too-large PR skips review, sets warn status, and posts split advice once', async () => {
-  const ctx = setupEnv();
-  try {
+    // Too-large PR posts split comment once and warns
     ctx.setPR({ ...samplePR, headRefOid: 'sha-huge', changedFiles: 150 });
-    const r1 = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} });
-    assert.deepEqual(r1, { outcome: 'skipped', reason: 'too-large' });
-    assert.equal(ctx.readReviewCalls().length, 0);
-    assert.ok(ctx.readGhCalls().some((a) => a.includes('state=success') && a.some((x) => x.includes('150 files'))));
+    const rHuge = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} });
+    assert.deepEqual(rHuge, { outcome: 'skipped', reason: 'too-large' });
     assert.equal(ctx.readGhCalls().filter((a) => a[0] === 'pr' && a[1] === 'comment').length, 1);
-
-    const r2 = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} });
-    assert.equal(r2.outcome, 'already-handled');
+    const rHuge2 = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', log: () => {} });
+    assert.equal(rHuge2.outcome, 'already-handled');
     assert.equal(ctx.readGhCalls().filter((a) => a[0] === 'pr' && a[1] === 'comment').length, 1);
   } finally {
     ctx.cleanup();

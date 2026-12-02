@@ -10,6 +10,7 @@ const DEFAULT_KEYS = new Set([
   'dailyLimit',
   'debounceSec',
   'maxAttempts',
+  'stageTimeoutSec',
   'reviewTimeoutSec',
   'onTooLarge',
   'commentOnTooLarge',
@@ -30,23 +31,24 @@ const REPO_KEYS = new Set([
   'dailyLimit',
   'debounceSec',
   'maxAttempts',
+  'stageTimeoutSec',
   'reviewTimeoutSec',
   'onTooLarge',
   'commentOnTooLarge',
 ]);
 const IDENTITY_GH_KEYS = new Set(['mode']);
-const IDENTITY_APP_KEYS = new Set(['mode', 'appId', 'installationId', 'privateKeyPath']);
 
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
-const REPO_NAME_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
-const SECRET_KEY_RE = /TOKEN|SECRET|PASSWORD|API_?KEY/i;
+const REPO_SEGMENT_RE = /^(?!\.\.?$)[A-Za-z0-9._-]+$/;
+const SECRET_OR_DANGEROUS_ENV_RE = /^(NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|PATH|GH_TOKEN|GITHUB_TOKEN|FACTORY_CONFIG)$|TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL/i;
 
 const DEFAULT_LIMITS = {
   maxChangedFiles: 150,
   dailyLimit: 10,
   debounceSec: 120,
   maxAttempts: 3,
-  reviewTimeoutSec: 2700,
+  stageTimeoutSec: 1800,
+  reviewTimeoutSec: 5400,
 };
 
 const LIMIT_BOUNDS = {
@@ -54,6 +56,7 @@ const LIMIT_BOUNDS = {
   dailyLimit: [1, 1000],
   debounceSec: [0, 3600],
   maxAttempts: [1, 10],
+  stageTimeoutSec: [60, 7200],
   reviewTimeoutSec: [60, 14400],
 };
 
@@ -111,30 +114,12 @@ function validateLimitsAndPolicies(obj, context) {
 function validateIdentity(identity) {
   if (identity === undefined) return { mode: 'gh' };
   if (!isPlainObject(identity)) throw new Error('identity must be an object');
-  validateEnum(identity.mode, ['gh', 'github-app'], 'identity.mode');
-
-  if (identity.mode === 'gh') {
-    assertKnownKeys(identity, IDENTITY_GH_KEYS, 'identity');
-    return { mode: 'gh' };
+  if (identity.mode === 'github-app') {
+    throw new Error('identity.mode "github-app" is not supported yet (Step 2 adds GitHub App token auth)');
   }
-
-  assertKnownKeys(identity, IDENTITY_APP_KEYS, 'identity');
-  for (const field of ['appId', 'installationId']) {
-    const val = identity[field];
-    if (typeof val !== 'string' && !Number.isInteger(val)) {
-      throw new Error(`identity.${field} must be a non-empty string or integer`);
-    }
-    if (String(val).trim().length === 0) {
-      throw new Error(`identity.${field} must not be empty`);
-    }
-  }
-  assertAbsolutePath(identity.privateKeyPath, 'identity.privateKeyPath');
-  return {
-    mode: 'github-app',
-    appId: String(identity.appId),
-    installationId: String(identity.installationId),
-    privateKeyPath: identity.privateKeyPath,
-  };
+  validateEnum(identity.mode, ['gh'], 'identity.mode');
+  assertKnownKeys(identity, IDENTITY_GH_KEYS, 'identity');
+  return { mode: 'gh' };
 }
 
 function validateProfile(name, profile) {
@@ -160,8 +145,8 @@ function validateProfile(name, profile) {
       throw new Error(`${ctx}.env must be an object`);
     }
     for (const [k, v] of Object.entries(profile.env)) {
-      if (SECRET_KEY_RE.test(k)) {
-        throw new Error(`${ctx}.env.${k} looks like a secret; secrets are not allowed in config`);
+      if (SECRET_OR_DANGEROUS_ENV_RE.test(k)) {
+        throw new Error(`${ctx}.env.${k} is blocked (secret or dangerous runtime override)`);
       }
       if (typeof v !== 'string') {
         throw new Error(`${ctx}.env.${k} must be a string`);
@@ -183,8 +168,9 @@ function validateProfile(name, profile) {
 
 function validateRepo(repoName, repo, profiles) {
   const ctx = `repos.${repoName}`;
-  if (!REPO_NAME_RE.test(repoName)) {
-    throw new Error(`Invalid repo key "${repoName}" (expected OWNER/REPO)`);
+  const parts = repoName.split('/');
+  if (parts.length !== 2 || !REPO_SEGMENT_RE.test(parts[0]) || !REPO_SEGMENT_RE.test(parts[1])) {
+    throw new Error(`Invalid repo key "${repoName}" (expected OWNER/REPO without dot segments)`);
   }
   if (!isPlainObject(repo)) {
     throw new Error(`${ctx} must be an object`);
@@ -227,8 +213,12 @@ export function validateConfig(raw, configPath = path.join(process.cwd(), 'confi
   }
   validateLimitsAndPolicies(rawDefaults, 'defaults');
 
+  const resolvedConfigDir = path.dirname(path.resolve(configPath));
   const resolvedStateDir = rawDefaults.stateDir
-    ?? path.resolve(path.dirname(path.resolve(configPath)), '..', 'state');
+    ?? path.resolve(
+      path.basename(resolvedConfigDir) === 'config' ? path.dirname(resolvedConfigDir) : resolvedConfigDir,
+      'state'
+    );
 
   const defaults = {
     reviewScript: rawDefaults.reviewScript ?? null,
@@ -240,6 +230,10 @@ export function validateConfig(raw, configPath = path.join(process.cwd(), 'confi
       Object.entries(rawDefaults).filter(([, v]) => v !== undefined)
     ),
   };
+
+  if (defaults.reviewTimeoutSec < defaults.stageTimeoutSec) {
+    throw new Error('defaults.reviewTimeoutSec must be >= defaults.stageTimeoutSec');
+  }
 
   const identity = validateIdentity(raw.identity);
 
@@ -295,6 +289,9 @@ export function resolveRepo(config, repoName) {
   const profile = config.profiles[repo.profile];
   const reviewScript = resolveReviewScript(config.defaults.reviewScript);
 
+  const stageTimeoutSec = repo.stageTimeoutSec ?? config.defaults.stageTimeoutSec;
+  const reviewTimeoutSec = repo.reviewTimeoutSec ?? config.defaults.reviewTimeoutSec;
+
   return {
     repo: matchedKey,
     trigger: repo.trigger,
@@ -306,7 +303,8 @@ export function resolveRepo(config, repoName) {
       dailyLimit: repo.dailyLimit ?? config.defaults.dailyLimit,
       debounceSec: repo.debounceSec ?? config.defaults.debounceSec,
       maxAttempts: repo.maxAttempts ?? config.defaults.maxAttempts,
-      reviewTimeoutSec: repo.reviewTimeoutSec ?? config.defaults.reviewTimeoutSec,
+      stageTimeoutSec,
+      reviewTimeoutSec: Math.max(reviewTimeoutSec, stageTimeoutSec),
     },
     onTooLarge: repo.onTooLarge ?? profile.onTooLarge ?? config.defaults.onTooLarge,
     commentOnTooLarge: repo.commentOnTooLarge ?? profile.commentOnTooLarge ?? config.defaults.commentOnTooLarge,

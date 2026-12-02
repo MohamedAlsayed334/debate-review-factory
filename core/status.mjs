@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 
 const execFileAsync = promisify(execFile);
+const GH_TIMEOUT_MS = 30_000;
 
 function findingLevel(finding) {
   if (finding?.severity === 'blocking') {
@@ -57,7 +58,7 @@ function truncate(text, max = 140) {
 
 /**
  * Map a review lifecycle outcome to a GitHub Commit Status or Check Run payload.
- * Returns `null` when no GitHub status update should be posted (e.g. `superseded`).
+ * `onTooLarge` is evaluated independently of `onFindings`.
  */
 export function decideStatus({
   outcome,
@@ -67,8 +68,6 @@ export function decideStatus({
   identityMode = 'gh',
   changedFiles = 0,
 }) {
-  if (outcome === 'superseded') return null;
-
   if (outcome === 'pending') {
     return {
       state: 'pending',
@@ -81,9 +80,47 @@ export function decideStatus({
     };
   }
 
+  if (outcome === 'superseded') {
+    return {
+      state: 'error',
+      description: 'superseded by newer commit',
+      checkRun: {
+        status: 'completed',
+        conclusion: 'cancelled',
+        title: 'Superseded by newer commit',
+        summary: 'A newer commit was pushed before this review finished.',
+      },
+    };
+  }
+
+  if (outcome === 'interrupted') {
+    return {
+      state: 'error',
+      description: 'review interrupted, retrying',
+      checkRun: {
+        status: 'completed',
+        conclusion: 'cancelled',
+        title: 'Review interrupted',
+        summary: 'The review worker shut down before completing; a later run will retry.',
+      },
+    };
+  }
+
+  if (outcome === 'already-reviewed') {
+    return {
+      state: 'success',
+      description: 'already reviewed',
+      checkRun: {
+        status: 'completed',
+        conclusion: identityMode === 'github-app' ? 'neutral' : 'success',
+        title: 'Already reviewed',
+        summary: 'This commit already has a debate-review comment on GitHub.',
+      },
+    };
+  }
+
   if (outcome === 'too-large') {
-    const block = onFindings === 'block' && onTooLarge === 'block';
-    if (block) {
+    if (onTooLarge === 'block') {
       const desc = truncate(`blocked: too large (${changedFiles} files) — split PR`);
       return {
         state: 'failure',
@@ -169,23 +206,29 @@ export function decideStatus({
   return null;
 }
 
-/** Publish status via GitHub Commit Status (`gh`) or Checks API (`github-app`). Never throws. */
+/**
+ * Publish status via GitHub Commit Status (`gh`) or Checks API (`github-app`).
+ * Returns `{ ok: true, checkRunId? }` on success, `{ ok: false }` on failure. Never throws.
+ */
 export async function setStatus({
   repo,
   sha,
   decision,
   identityMode = 'gh',
+  checkRunId = null,
   env = process.env,
   log = console.error,
 }) {
-  if (!decision) return;
+  if (!decision) return { ok: true };
   try {
     if (identityMode === 'github-app' && decision.checkRun) {
+      const endpoint = checkRunId ? `repos/${repo}/check-runs/${checkRunId}` : `repos/${repo}/check-runs`;
+      const method = checkRunId ? 'PATCH' : 'POST';
       const args = [
         'api',
         '-X',
-        'POST',
-        `repos/${repo}/check-runs`,
+        method,
+        endpoint,
         '-f',
         'name=debate-review',
         '-f',
@@ -200,8 +243,15 @@ export async function setStatus({
       if (decision.checkRun.conclusion) {
         args.push('-f', `conclusion=${decision.checkRun.conclusion}`);
       }
-      await execFileAsync('gh', args, { env });
-      return;
+      const { stdout } = await execFileAsync('gh', args, { env, timeout: GH_TIMEOUT_MS });
+      let createdId = checkRunId;
+      try {
+        const parsed = JSON.parse(stdout);
+        if (parsed?.id) createdId = parsed.id;
+      } catch {
+        // fake gh or empty stdout
+      }
+      return { ok: true, checkRunId: createdId };
     }
 
     await execFileAsync(
@@ -218,10 +268,13 @@ export async function setStatus({
         '-f',
         `description=${truncate(decision.description)}`,
       ],
-      { env }
+      { env, timeout: GH_TIMEOUT_MS }
     );
+    return { ok: true };
   } catch (err) {
-    log(`failed to set status on ${repo}@${sha.slice(0, 7)}: ${err.message}`);
+    const shortSha = typeof sha === 'string' && sha.length > 0 ? sha.slice(0, 7) : 'unknown';
+    log(`failed to set status on ${repo}@${shortSha}: ${err.message}`);
+    return { ok: false };
   }
 }
 
@@ -229,20 +282,19 @@ export async function setStatus({
 export async function postTooLargeComment({
   repo,
   prNumber,
-  sha,
   changedFiles,
   maxChangedFiles,
   env = process.env,
   log = console.error,
 }) {
-  const marker = `<!-- debate-review-too-large head=${sha} -->`;
+  const marker = '<!-- debate-review-too-large -->';
   try {
     const existing = await execFileAsync(
       'gh',
       ['api', `repos/${repo}/issues/${prNumber}/comments`, '--paginate', '-q', '.[].body'],
-      { env }
+      { env, timeout: GH_TIMEOUT_MS }
     );
-    if ((existing.stdout || '').includes(marker)) return;
+    if ((existing.stdout || '').includes(marker)) return true;
 
     const body = [
       marker,
@@ -253,9 +305,11 @@ export async function postTooLargeComment({
     await execFileAsync(
       'gh',
       ['pr', 'comment', String(prNumber), '--repo', repo, '--body', body],
-      { env }
+      { env, timeout: GH_TIMEOUT_MS }
     );
+    return true;
   } catch (err) {
     log(`failed to post too-large comment on ${repo}#${prNumber}: ${err.message}`);
+    return false;
   }
 }

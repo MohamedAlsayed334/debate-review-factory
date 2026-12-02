@@ -5,7 +5,8 @@
     "dailyLimit": 10,
     "debounceSec": 120,
     "maxAttempts": 3,
-    "reviewTimeoutSec": 2700,
+    "stageTimeoutSec": 1800,
+    "reviewTimeoutSec": 5400,
     "onTooLarge": "warn",
     "commentOnTooLarge": true
   },

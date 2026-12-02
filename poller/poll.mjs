@@ -1,11 +1,13 @@
 #!/usr/bin/env node
 import { execFile } from 'node:child_process';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { loadConfig } from '../core/config.mjs';
 import { reviewIfEligible } from '../core/review.mjs';
 
 const execFileAsync = promisify(execFile);
+const GH_TIMEOUT_MS = 30_000;
 
 const HELP = `poll.mjs — poll configured GitHub repos for PRs needing debate-review
 
@@ -16,7 +18,7 @@ Environment:
   FACTORY_CONFIG   Path to factory.config.json (default: ./config/factory.config.json)
 `;
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const opts = { dryRun: false, configPath: process.env.FACTORY_CONFIG || path.resolve('config', 'factory.config.json') };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -39,20 +41,52 @@ function parseArgs(argv) {
   return opts;
 }
 
-async function listOpenPRs(repo) {
-  const { stdout } = await execFileAsync('gh', [
-    'pr',
-    'list',
-    '--repo',
-    repo,
-    '--state',
-    'open',
-    '--limit',
-    '50',
-    '--json',
-    'number',
-  ]);
-  return JSON.parse(stdout);
+export async function listOpenPRNumbers(repo) {
+  const { stdout } = await execFileAsync(
+    'gh',
+    ['api', `repos/${repo}/pulls?state=open&per_page=100`, '--paginate', '-q', '.[].number'],
+    { timeout: GH_TIMEOUT_MS }
+  );
+  return stdout
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .map((line) => Number(line))
+    .filter((n) => Number.isInteger(n) && n > 0);
+}
+
+export async function runPoll({ config, dryRun = false, listPRs = listOpenPRNumbers, review = reviewIfEligible, log = console.log, errorLog = console.error, isShuttingDown = () => false }) {
+  for (const [repo, repoCfg] of Object.entries(config.repos)) {
+    if (isShuttingDown()) break;
+    if (repoCfg.trigger !== 'poll' && repoCfg.trigger !== 'both') continue;
+
+    let prNumbers;
+    try {
+      prNumbers = await listPRs(repo);
+    } catch (err) {
+      errorLog(`${repo}: failed to list PRs (${err.message}), skipping`);
+      continue;
+    }
+
+    for (const prNumber of prNumbers) {
+      if (isShuttingDown()) break;
+      try {
+        const res = await review({
+          config,
+          repo,
+          prNumber,
+          source: 'poll',
+          dryRun,
+          log,
+        });
+        if (dryRun && res.stdoutTail) {
+          process.stdout.write(`\n--- dry-run ${repo}#${prNumber} ---\n${res.stdoutTail}\n`);
+        }
+      } catch (err) {
+        errorLog(`${repo}#${prNumber}: unexpected error (${err.message})`);
+      }
+    }
+  }
 }
 
 async function main() {
@@ -66,37 +100,25 @@ async function main() {
     process.exit(2);
   }
 
-  for (const [repo, repoCfg] of Object.entries(config.repos)) {
-    if (repoCfg.trigger !== 'poll' && repoCfg.trigger !== 'both') continue;
+  let shuttingDown = false;
+  const markShutdown = () => {
+    shuttingDown = true;
+  };
+  process.on('SIGINT', markShutdown);
+  process.on('SIGTERM', markShutdown);
 
-    let prs;
-    try {
-      prs = await listOpenPRs(repo);
-    } catch (err) {
-      console.error(`${repo}: failed to list PRs (${err.message}), skipping`);
-      continue;
-    }
-
-    for (const pr of prs) {
-      try {
-        const res = await reviewIfEligible({
-          config,
-          repo,
-          prNumber: pr.number,
-          source: 'poll',
-          dryRun: opts.dryRun,
-        });
-        if (opts.dryRun && res.stdoutTail) {
-          process.stdout.write(`\n--- dry-run ${repo}#${pr.number} ---\n${res.stdoutTail}\n`);
-        }
-      } catch (err) {
-        console.error(`${repo}#${pr.number}: unexpected error (${err.message})`);
-      }
-    }
+  try {
+    await runPoll({ config, dryRun: opts.dryRun, isShuttingDown: () => shuttingDown });
+  } finally {
+    process.removeListener('SIGINT', markShutdown);
+    process.removeListener('SIGTERM', markShutdown);
   }
 }
 
-main().catch((err) => {
-  console.error(err);
-  process.exit(1);
-});
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+if (isMain) {
+  main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+  });
+}
