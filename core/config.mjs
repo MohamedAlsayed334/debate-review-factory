@@ -228,10 +228,10 @@ export function validateConfig(raw, configPath = path.join(process.cwd(), 'confi
     throw new Error('defaults must be an object');
   }
   assertKnownKeys(rawDefaults, DEFAULT_KEYS, 'defaults');
-  if (rawDefaults.reviewScript !== undefined) {
+  if (rawDefaults.reviewScript != null) {
     assertAbsolutePath(rawDefaults.reviewScript, 'defaults.reviewScript');
   }
-  if (rawDefaults.stateDir !== undefined) {
+  if (rawDefaults.stateDir != null) {
     assertAbsolutePath(rawDefaults.stateDir, 'defaults.stateDir');
   }
   validateLimitsAndPolicies(rawDefaults, 'defaults');

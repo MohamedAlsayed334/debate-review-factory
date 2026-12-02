@@ -3,7 +3,6 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import readline from 'node:readline/promises';
 import { isValidRepoName, validateConfig } from '../core/config.mjs';
 import { findSkillFile, resolveReviewScript } from '../core/skills.mjs';
 import {
@@ -14,8 +13,17 @@ import {
   loadGlobalLanesDoc,
   upsertLaneViaDelegateSetup,
 } from './lib.mjs';
+import { promptInput, promptYesNo, selectMany, selectOne } from './ui.mjs';
 
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
+
+const EFFORT_CHOICES = {
+  agy: ['high', 'medium', 'low'],
+  claude: ['high', 'medium', 'low', 'xhigh', 'max', 'ultracode'],
+  copilot: ['high', 'medium', 'low', 'xhigh', 'max'],
+  codex: ['high', 'medium', 'low'],
+  grok: ['high', 'medium', 'low'],
+};
 
 const HELP = `setup — interactive setup wizard for debate-review-factory
 
@@ -51,43 +59,6 @@ function parseArgs(argv) {
   return opts;
 }
 
-async function ask(rl, promptText, defaultVal = '') {
-  const suffix = defaultVal ? ` [${defaultVal}]` : '';
-  const answer = (await rl.question(`${promptText}${suffix}: `)).trim();
-  return answer || defaultVal;
-}
-
-async function askValidated(rl, promptText, defaultVal, validateFn) {
-  while (true) {
-    const value = await ask(rl, promptText, defaultVal);
-    const err = validateFn(value);
-    if (!err) return value;
-    console.log(`Invalid input: ${err}`);
-  }
-}
-
-async function askYesNo(rl, promptText, defaultYes = false) {
-  const hint = defaultYes ? 'Y/n' : 'y/N';
-  const answer = (await rl.question(`${promptText} [${hint}]: `)).trim().toLowerCase();
-  if (!answer) return defaultYes;
-  return answer === 'y' || answer === 'yes';
-}
-
-async function chooseOption(rl, title, options, defaultIndex = 0) {
-  console.log(`\n${title}`);
-  for (let i = 0; i < options.length; i += 1) {
-    console.log(`  ${i + 1}) ${options[i].label}`);
-  }
-  while (true) {
-    const raw = await ask(rl, 'Select number', String(defaultIndex + 1));
-    const idx = Number(raw) - 1;
-    if (Number.isInteger(idx) && idx >= 0 && idx < options.length) {
-      return options[idx].value;
-    }
-    console.log(`Please enter a number between 1 and ${options.length}.`);
-  }
-}
-
 function runBootstrapIfNeeded(skipBootstrap) {
   if (skipBootstrap) return;
   const script = path.resolve('bootstrap', 'install.mjs');
@@ -107,7 +78,12 @@ function discoverReviewCapableClis() {
   if (res.status !== 0 || !res.stdout) {
     throw new Error(`Failed to run discover.mjs: ${res.stderr || `exit ${res.status}`}`);
   }
-  const parsed = JSON.parse(res.stdout);
+  let parsed;
+  try {
+    parsed = JSON.parse(res.stdout);
+  } catch (err) {
+    throw new Error(`discover.mjs returned invalid JSON: ${err.message}${res.stderr ? ` (${res.stderr.trim()})` : ''}`);
+  }
   return (parsed.discovered || []).filter((item) => item.supports?.includes('readOnly'));
 }
 
@@ -118,93 +94,146 @@ function loadGlobalLanes() {
   return { configScript, lanes: doc.lanes };
 }
 
-async function pickModel(rl, cli) {
-  const values = cli.models?.values || [];
-  if (values.length === 0) {
-    return ask(rl, `Model for ${cli.key}${cli.key === 'opencode' ? ' (provider/model, required)' : ' (optional, enter to skip)'}`);
-  }
-
-  let filter = '';
-  if (values.length > 20) {
-    console.log(`\n${cli.key} reported ${values.length}+ models (e.g. ${values.slice(0, 5).join(', ')}).`);
-    filter = await ask(rl, 'Filter models by substring (or press Enter to type model directly)', '');
-  }
-
-  const matches = filter
-    ? values.filter((m) => m.toLowerCase().includes(filter.toLowerCase())).slice(0, 20)
-    : values.slice(0, 20);
-
-  if (matches.length > 0 && (values.length <= 20 || filter)) {
-    const opts = [
-      ...matches.map((m) => ({ label: m, value: m })),
-      { label: '(type custom model name)', value: '__custom__' },
-    ];
-    const picked = await chooseOption(rl, `Models for ${cli.key}`, opts, 0);
-    if (picked !== '__custom__') return picked;
-  }
-
-  return ask(rl, `Enter model for ${cli.key}${cli.key === 'opencode' ? ' (provider/model)' : ''}`);
-}
-
-async function selectOrCreateLane(rl, roleLabel, { clis, configScript, lanes }) {
-  const existingNames = Object.keys(lanes);
-  const options = [
-    ...existingNames.map((name) => {
-      const l = lanes[name];
-      return {
-        label: `Use existing lane "${name}" (${l.implementer}${l.model ? `, ${l.model}` : ''})`,
-        value: { action: 'use', name },
-      };
-    }),
-    { label: `Create or update a lane for ${roleLabel}`, value: { action: 'create' } },
-  ];
-
-  const defaultName = roleLabel === 'main' ? 'review-main' : 'review-debate';
-  const defIdx = Math.max(0, existingNames.indexOf(defaultName));
-  const choice = await chooseOption(rl, `Choose ${roleLabel} lane`, options, existingNames.length ? defIdx : 0);
-
-  if (choice.action === 'use') {
-    return { laneName: choice.name, lanes };
-  }
-
-  const laneName = await askValidated(
-    rl,
-    'Lane name',
-    defaultName,
-    (v) => (/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v) ? null : 'must start with alphanumeric and use only A-Z, a-z, 0-9, ., _, -')
-  );
-  const cli = await chooseOption(
-    rl,
-    `Choose reviewer CLI for "${laneName}"`,
-    clis.map((c) => ({
-      label: `${c.key} (${c.version || 'installed'}${c.authenticated === true ? ', logged in' : ''})`,
-      value: c,
-    }))
-  );
-
-  let model = '';
-  if (cli.supports.includes('model')) {
-    while (true) {
-      model = await pickModel(rl, cli);
-      if (cli.key !== 'opencode' || (model.includes('/') && model.indexOf('/') > 0 && /[^/]/.test(model.slice(model.indexOf('/') + 1)))) {
-        break;
-      }
-      console.log('OpenCode requires model in `provider/model` format (e.g. opencode/big-pickle).');
+function loadModelsForCli(cli) {
+  const base = cli.models?.values || [];
+  if (cli.key === 'opencode' && cli.models?.truncated && cli.path) {
+    console.log('Loading full OpenCode model list...');
+    const res = spawnSync(cli.path, ['models'], { encoding: 'utf8', timeout: 20_000 });
+    if (res.status === 0 && res.stdout) {
+      const full = res.stdout
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .filter((line) => /^[^/\s]+\/[^\s]+$/.test(line));
+      if (full.length > 0) return [...new Set(full)];
     }
   }
+  return base;
+}
 
+async function pickModel(cli) {
+  const values = loadModelsForCli(cli);
+  if (values.length === 0) {
+    return promptInput(
+      `Model for ${cli.key}${cli.key === 'opencode' ? ' (provider/model, required)' : ' (optional, enter to skip)'}`,
+      '',
+      cli.key === 'opencode'
+        ? (v) => (v.includes('/') && v.indexOf('/') > 0 && /[^/]/.test(v.slice(v.indexOf('/') + 1)) ? null : 'OpenCode requires provider/model')
+        : null
+    );
+  }
+
+  const options = [
+    ...values.map((m) => ({ label: m, value: m })),
+    { label: '(type custom model name...)', value: '__custom__' },
+  ];
+
+  const picked = await selectOne({
+    title: `Choose model for ${cli.key} (${values.length} available)`,
+    options,
+    searchable: values.length > 8,
+  });
+
+  if (picked !== '__custom__') return picked;
+
+  return promptInput(
+    `Custom model for ${cli.key}${cli.key === 'opencode' ? ' (provider/model)' : ''}`,
+    '',
+    cli.key === 'opencode'
+      ? (v) => (v.includes('/') && v.indexOf('/') > 0 && /[^/]/.test(v.slice(v.indexOf('/') + 1)) ? null : 'OpenCode requires provider/model')
+      : (v) => (v.length > 0 ? null : 'model cannot be empty')
+  );
+}
+
+async function pickDial(cli) {
   let effort = '';
   let variant = '';
   if (cli.supports.includes('variant')) {
-    variant = await ask(rl, 'Reasoning variant (e.g. high, medium, low; enter to skip)', '');
+    variant = await selectOne({
+      title: `Reasoning variant for ${cli.key}`,
+      options: [
+        { label: '(default / none)', value: '' },
+        { label: 'high', value: 'high' },
+        { label: 'medium', value: 'medium' },
+        { label: 'low', value: 'low' },
+        { label: 'minimal', value: 'minimal' },
+        { label: 'max', value: 'max' },
+      ],
+    });
   } else if (cli.supports.includes('effort')) {
-    effort = await ask(rl, 'Reasoning effort (e.g. high, medium, low; enter to skip)', '');
+    const choices = EFFORT_CHOICES[cli.key] || ['high', 'medium', 'low'];
+    effort = await selectOne({
+      title: `Reasoning effort for ${cli.key}`,
+      options: [
+        { label: '(default / none)', value: '' },
+        ...choices.map((c) => ({ label: c, value: c })),
+      ],
+    });
+  }
+  return { effort, variant };
+}
+
+async function selectOrCreateLane(roleLabel, { clis, configScript, lanes, excludeLane = null }) {
+  const capableKeys = new Set(clis.map((c) => c.key));
+  const compatibleNames = Object.keys(lanes).filter(
+    (name) => name !== excludeLane && capableKeys.has(lanes[name]?.implementer)
+  );
+  const defaultName = roleLabel === 'main' ? 'review-main' : 'review-debate';
+
+  if (compatibleNames.length > 0) {
+    const options = [
+      ...compatibleNames.map((name) => {
+        const l = lanes[name];
+        const dial = l.variant ? `, variant=${l.variant}` : l.effort ? `, effort=${l.effort}` : '';
+        return {
+          label: `Use existing lane "${name}" (${l.implementer}${l.model ? `, ${l.model}` : ''}${dial})`,
+          value: { action: 'use', name },
+        };
+      }),
+      { label: `Create or update a lane for ${roleLabel}`, value: { action: 'create' } },
+    ];
+
+    const matchIdx = compatibleNames.indexOf(defaultName);
+    const initialIndex = matchIdx !== -1 ? matchIdx : options.length - 1;
+    const choice = await selectOne({
+      title: `Choose ${roleLabel} lane`,
+      options,
+      initialIndex,
+    });
+    if (choice.action === 'use') {
+      return { laneName: choice.name, lanes };
+    }
+  } else {
+    console.log(`\nNo compatible read-only lanes available for ${roleLabel} — creating "${defaultName}".`);
   }
 
+  const laneName = await promptInput(
+    `Lane name for ${roleLabel}`,
+    defaultName,
+    (v) => {
+      if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v)) {
+        return 'must start with alphanumeric and use only A-Z, a-z, 0-9, ., _, -';
+      }
+      if (excludeLane && v === excludeLane) {
+        return `must be different from main lane "${excludeLane}"`;
+      }
+      return null;
+    }
+  );
+
+  const cli = await selectOne({
+    title: `Choose reviewer CLI for "${laneName}"`,
+    options: clis.map((c) => ({
+      label: `${c.key} (${c.version || 'installed'}${c.authenticated === true ? ', logged in' : ''})`,
+      value: c,
+    })),
+  });
+
+  const model = cli.supports.includes('model') ? await pickModel(cli) : '';
+  const { effort, variant } = await pickDial(cli);
   const entry = buildLaneEntry({ implementer: cli.key, model, effort, variant });
+
   console.log(`\nPreview lane "${laneName}": ${JSON.stringify(entry)}`);
-  const ok = await askYesNo(rl, 'Write this lane to global delegate-skills config?', true);
-  if (!ok) {
+  if (!(await promptYesNo('Write this lane to global delegate-skills config?', true))) {
     throw new Error('Lane creation cancelled by user.');
   }
   const updatedLanes = upsertLaneViaDelegateSetup({ delegateConfigScript: configScript, laneName, laneEntry: entry });
@@ -218,7 +247,7 @@ function getGhLogin() {
 }
 
 function listGhRepos() {
-  const res = spawnSync('gh', ['repo', 'list', '--limit', '30', '--json', 'nameWithOwner'], {
+  const res = spawnSync('gh', ['repo', 'list', '--limit', '50', '--json', 'nameWithOwner'], {
     encoding: 'utf8',
     timeout: 15_000,
   });
@@ -237,25 +266,23 @@ function expandHome(filePath) {
   return filePath;
 }
 
-async function configureIdentity(rl, currentIdentity) {
-  const mode = await chooseOption(
-    rl,
-    'GitHub authentication mode',
-    [
+async function configureIdentity(currentIdentity) {
+  const mode = await selectOne({
+    title: 'GitHub authentication mode',
+    options: [
       { label: 'gh CLI account (default — uses `gh auth login` on this VPS)', value: 'gh' },
       { label: 'GitHub App (optional — bot identity + Checks API `neutral` status)', value: 'github-app' },
     ],
-    currentIdentity?.mode === 'github-app' ? 1 : 0
-  );
+    initialIndex: currentIdentity?.mode === 'github-app' ? 1 : 0,
+  });
 
   if (mode === 'gh') return { mode: 'gh' };
 
   const validatePositiveId = (v) => (/^[1-9][0-9]*$/.test(v) ? null : 'must be a positive integer ID');
-  const appId = await askValidated(rl, 'GitHub App ID', currentIdentity?.appId || '', validatePositiveId);
-  const installationId = await askValidated(rl, 'GitHub App Installation ID', currentIdentity?.installationId || '', validatePositiveId);
+  const appId = await promptInput('GitHub App ID', currentIdentity?.appId || '', validatePositiveId);
+  const installationId = await promptInput('GitHub App Installation ID', currentIdentity?.installationId || '', validatePositiveId);
 
-  const rawKeyPath = await askValidated(
-    rl,
+  const rawKeyPath = await promptInput(
     'Absolute path to .pem private key',
     currentIdentity?.privateKeyPath || '',
     (v) => {
@@ -274,50 +301,44 @@ async function configureIdentity(rl, currentIdentity) {
   return { mode: 'github-app', appId, installationId, privateKeyPath: expandHome(rawKeyPath) };
 }
 
-async function configureProfile(rl, existingProfiles, { clis, configScript, initialLanes }) {
+async function configureProfile(existingProfiles, { clis, configScript, initialLanes }) {
   let lanes = initialLanes;
   const defaultProfileName = Object.keys(existingProfiles).length === 0 ? 'default' : '';
-  const profileName = await askValidated(
-    rl,
+  const profileName = await promptInput(
     'Profile name (lowercase letters, digits, hyphens)',
     defaultProfileName,
     (v) => (PROFILE_NAME_RE.test(v) ? null : 'must match ^[a-z0-9][a-z0-9-]{0,40}$')
   );
 
-  const mainSel = await selectOrCreateLane(rl, 'main', { clis, configScript, lanes });
+  const mainSel = await selectOrCreateLane('main', { clis, configScript, lanes });
   lanes = mainSel.lanes;
-  let debateSel = await selectOrCreateLane(rl, 'debate', { clis, configScript, lanes });
+  const debateSel = await selectOrCreateLane('debate', {
+    clis,
+    configScript,
+    lanes,
+    excludeLane: mainSel.laneName,
+  });
   lanes = debateSel.lanes;
 
-  while (mainSel.laneName === debateSel.laneName) {
-    console.log('debateLane must be different from mainLane.');
-    debateSel = await selectOrCreateLane(rl, 'debate', { clis, configScript, lanes });
-    lanes = debateSel.lanes;
-  }
-
-  const onFindings = await chooseOption(
-    rl,
-    `When P0/P1 findings exist for profile "${profileName}"`,
-    [
+  const onFindings = await selectOne({
+    title: `When P0/P1 findings exist for profile "${profileName}"`,
+    options: [
       { label: 'comment — post review comment only (never block merge)', value: 'comment' },
       { label: 'block — post review comment + set failing GitHub status', value: 'block' },
     ],
-    0
-  );
+  });
 
-  const onTooLarge = await chooseOption(
-    rl,
-    `When a PR exceeds maxChangedFiles for profile "${profileName}"`,
-    [
+  const onTooLarge = await selectOne({
+    title: `When a PR exceeds maxChangedFiles for profile "${profileName}"`,
+    options: [
       { label: 'warn — skip review, post split advice comment, set non-blocking status (success / neutral)', value: 'warn' },
       { label: 'block — skip review, post split advice comment, set failure status', value: 'block' },
     ],
-    0
-  );
+  });
 
-  const commentOnTooLarge = await askYesNo(rl, 'Post a PR comment advising to split huge PRs?', true);
+  const commentOnTooLarge = await promptYesNo('Post a PR comment advising to split huge PRs?', true);
 
-  if (await askYesNo(rl, 'Run `review-pr.mjs --check` right now to test both lanes?', true)) {
+  if (await promptYesNo('Run `review-pr.mjs --check` right now to test both lanes?', true)) {
     const reviewScript = resolveReviewScript(null);
     if (reviewScript) {
       const checkRes = spawnSync(
@@ -326,7 +347,7 @@ async function configureProfile(rl, existingProfiles, { clis, configScript, init
         { stdio: 'inherit' }
       );
       if (checkRes.status !== 0) {
-        const cont = await askYesNo(rl, 'Lane check failed above. Keep this profile anyway?', false);
+        const cont = await promptYesNo('Lane check failed above. Keep this profile anyway?', false);
         if (!cont) throw new Error('Setup aborted because lane check failed.');
       }
     }
@@ -346,54 +367,92 @@ async function configureProfile(rl, existingProfiles, { clis, configScript, init
   };
 }
 
-async function configureRepos(rl, config, defaultAuthor) {
+async function promptManualRepos(existingSet) {
+  const added = [];
+  while (true) {
+    const manual = await promptInput(
+      'Repository (OWNER/REPO, or blank to stop)',
+      '',
+      (v) => {
+        if (!v) return null;
+        if (!isValidRepoName(v)) return 'must be OWNER/REPO without dot segments';
+        return null;
+      }
+    );
+    if (!manual) break;
+    if (!existingSet.has(manual)) {
+      added.push(manual);
+      existingSet.add(manual);
+    }
+    if (!(await promptYesNo('Add another repository manually?', false))) break;
+  }
+  return added;
+}
+
+async function configureRepos(config, defaultAuthor) {
   const ghRepos = listGhRepos();
   const profileNames = Object.keys(config.profiles);
+  const selectedRepos = [];
+  const seen = new Set();
 
-  while (true) {
-    let repoName = '';
-    if (ghRepos.length > 0) {
-      repoName = await chooseOption(
-        rl,
-        'Pick a repository to configure',
-        [
-          ...ghRepos.map((r) => ({ label: r, value: r })),
-          { label: '(enter OWNER/REPO manually)', value: '__manual__' },
-        ]
-      );
+  if (ghRepos.length > 0) {
+    const picked = await selectMany({
+      title: 'Check repositories to configure (Space toggles; uncheck to remove)',
+      options: [
+        ...ghRepos.map((r) => ({ label: r, value: r })),
+        { label: '(enter additional OWNER/REPO manually)', value: '__manual__' },
+      ],
+      initialSelected: Object.keys(config.repos).filter((r) => ghRepos.includes(r)),
+      minSelected: 0,
+    });
+    for (const r of picked) {
+      if (r !== '__manual__' && !seen.has(r)) {
+        selectedRepos.push(r);
+        seen.add(r);
+      }
     }
-    if (!repoName || repoName === '__manual__') {
-      repoName = await askValidated(
-        rl,
-        'Repository (OWNER/REPO)',
-        '',
-        (v) => (isValidRepoName(v) ? null : 'must be OWNER/REPO without dot segments')
-      );
+    if (picked.includes('__manual__')) {
+      selectedRepos.push(...(await promptManualRepos(seen)));
     }
 
+    const uncheckedExisting = Object.keys(config.repos).filter(
+      (r) => ghRepos.includes(r) && !seen.has(r)
+    );
+    if (uncheckedExisting.length > 0) {
+      if (await promptYesNo(`Remove unchecked repo(s) from config (${uncheckedExisting.join(', ')})?`, true)) {
+        for (const r of uncheckedExisting) delete config.repos[r];
+      }
+    }
+  } else {
+    console.log('\nNo repositories returned by `gh repo list` (if using `gh`, check `gh auth status`).');
+    if (await promptYesNo('Enter repositories manually now?', Object.keys(config.repos).length === 0)) {
+      selectedRepos.push(...(await promptManualRepos(seen)));
+    }
+  }
+
+  for (const repoName of selectedRepos) {
+    console.log(`\n--- Configuring ${repoName} ---`);
     const existingRepo = config.repos[repoName] || {};
+
     const profile = profileNames.length === 1
       ? profileNames[0]
-      : await chooseOption(
-        rl,
-        `Profile for ${repoName}`,
-        profileNames.map((p) => ({ label: p, value: p })),
-        Math.max(0, profileNames.indexOf(existingRepo.profile))
-      );
+      : await selectOne({
+        title: `Profile for ${repoName}`,
+        options: profileNames.map((p) => ({ label: p, value: p })),
+        initialIndex: Math.max(0, profileNames.indexOf(existingRepo.profile)),
+      });
 
-    const trigger = await chooseOption(
-      rl,
-      `Trigger mode for ${repoName}`,
-      [
+    const trigger = await selectOne({
+      title: `Trigger mode for ${repoName}`,
+      options: [
         { label: 'poll — systemd timer checks every 3 minutes (no workflow file needed)', value: 'poll' },
         { label: 'ci — GitHub Actions self-hosted runner triggers immediately', value: 'ci' },
         { label: 'both — instant CI + poller safety net with atomic dedupe', value: 'both' },
       ],
-      Math.max(0, ['poll', 'ci', 'both'].indexOf(existingRepo.trigger))
-    );
+      initialIndex: Math.max(0, ['poll', 'ci', 'both'].indexOf(existingRepo.trigger)),
+    });
 
-    const authorsRaw = await askValidated(
-      rl,
+    const authorsRaw = await promptInput(
       'Allowed PR author logins (comma-separated)',
       existingRepo.authors?.join(',') || defaultAuthor,
       (v) => {
@@ -403,10 +462,10 @@ async function configureRepos(rl, config, defaultAuthor) {
     );
     const authors = authorsRaw.split(',').map((s) => s.trim()).filter(Boolean);
 
-    const maxChangedFiles = Number(await askValidated(
-      rl,
+    const maxDefault = existingRepo.maxChangedFiles ?? config.defaults?.maxChangedFiles ?? 150;
+    const maxChangedFiles = Number(await promptInput(
       'maxChangedFiles for this repo',
-      String(existingRepo.maxChangedFiles ?? config.defaults.maxChangedFiles),
+      String(maxDefault),
       (v) => {
         const n = Number(v);
         return Number.isInteger(n) && n >= 1 && n <= 5000 ? null : 'must be an integer between 1 and 5000';
@@ -420,14 +479,10 @@ async function configureRepos(rl, config, defaultAuthor) {
       authors,
       maxChangedFiles,
     };
-
-    if (!(await askYesNo(rl, 'Configure another repository?', false))) {
-      break;
-    }
   }
 }
 
-async function writeGeneratedDeploymentFiles(rl, config, configPath) {
+function writeGeneratedDeploymentFiles(config, configPath, runnerLabel) {
   const factoryDir = process.cwd();
   const generatedDir = path.join(factoryDir, 'generated');
   const triggers = Object.values(config.repos).map((r) => r.trigger);
@@ -457,11 +512,6 @@ async function writeGeneratedDeploymentFiles(rl, config, configPath) {
   }
 
   if (needsCi) {
-    const runnerLabel = await ask(
-      rl,
-      '\nGitHub Actions runner label (use a dedicated label if the repo/org has multiple runners)',
-      'self-hosted'
-    );
     const workflowPath = path.join(generatedDir, 'debate-review.yml');
     fs.writeFileSync(workflowPath, buildWorkflowYaml({ factoryDir, configPath, runnerLabel }));
 
@@ -481,46 +531,59 @@ async function main() {
   }
 
   let { configScript, lanes } = loadGlobalLanes();
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
 
-  try {
-    let config = createStarterConfig();
-    if (fs.existsSync(opts.configPath)) {
-      const keep = await askYesNo(rl, `Found existing config at ${opts.configPath}. Edit/add to it?`, true);
-      if (keep) {
-        config = JSON.parse(fs.readFileSync(opts.configPath, 'utf8'));
+  let config = createStarterConfig();
+  if (fs.existsSync(opts.configPath)) {
+    const keep = await promptYesNo(`Found existing config at ${opts.configPath}. Edit/add to it?`, true);
+    if (keep) {
+      let existingRaw;
+      try {
+        existingRaw = JSON.parse(fs.readFileSync(opts.configPath, 'utf8'));
+        validateConfig(existingRaw, opts.configPath);
+      } catch (err) {
+        throw new Error(`Existing config at ${opts.configPath} is invalid: ${err.message}`);
       }
+      config = existingRaw;
+    } else {
+      console.log(`Starting fresh configuration (will overwrite ${opts.configPath} only if you confirm at the end).`);
     }
-
-    config.identity = await configureIdentity(rl, config.identity);
-
-    do {
-      const profRes = await configureProfile(rl, config.profiles, { clis, configScript, initialLanes: lanes });
-      lanes = profRes.lanes;
-      config.profiles[profRes.profileName] = profRes.profile;
-    } while (await askYesNo(rl, 'Add or edit another profile?', false));
-
-    const defaultAuthor = getGhLogin();
-    await configureRepos(rl, config, defaultAuthor);
-
-    const validated = validateConfig(config, opts.configPath);
-    console.log('\n--- Final configuration preview ---');
-    console.log(JSON.stringify(config, null, 2));
-
-    if (!(await askYesNo(rl, `\nWrite configuration to ${opts.configPath}?`, true))) {
-      console.log('Aborted without writing.');
-      return;
-    }
-
-    fs.mkdirSync(path.dirname(opts.configPath), { recursive: true });
-    fs.writeFileSync(opts.configPath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
-    console.log(`✓ Saved ${opts.configPath} (${Object.keys(validated.repos).length} repo(s) configured)`);
-
-    await writeGeneratedDeploymentFiles(rl, validated, opts.configPath);
-    console.log('\nTest now with: npm run poll -- --dry-run');
-  } finally {
-    rl.close();
   }
+
+  config.identity = await configureIdentity(config.identity);
+
+  do {
+    const profRes = await configureProfile(config.profiles, { clis, configScript, initialLanes: lanes });
+    lanes = profRes.lanes;
+    config.profiles[profRes.profileName] = profRes.profile;
+  } while (await promptYesNo('Add or edit another profile?', false));
+
+  const defaultAuthor = getGhLogin();
+  await configureRepos(config, defaultAuthor);
+
+  const needsCi = Object.values(config.repos).some((r) => r.trigger === 'ci' || r.trigger === 'both');
+  let runnerLabel = 'self-hosted';
+  if (needsCi) {
+    runnerLabel = await promptInput(
+      'GitHub Actions runner label (use a dedicated label if the repo/org has multiple runners)',
+      'self-hosted'
+    );
+  }
+
+  const validated = validateConfig(config, opts.configPath);
+  console.log('\n--- Final configuration preview ---');
+  console.log(JSON.stringify(config, null, 2));
+
+  if (!(await promptYesNo(`\nWrite configuration to ${opts.configPath}?`, true))) {
+    console.log('Aborted without writing.');
+    return;
+  }
+
+  fs.mkdirSync(path.dirname(opts.configPath), { recursive: true });
+  fs.writeFileSync(opts.configPath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
+  console.log(`✓ Saved ${opts.configPath} (${Object.keys(validated.repos).length} repo(s) configured)`);
+
+  writeGeneratedDeploymentFiles(validated, opts.configPath, runnerLabel);
+  console.log('\nTest now with: npm run poll -- --dry-run');
 }
 
 main().catch((err) => {

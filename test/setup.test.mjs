@@ -5,6 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { findSkillFile } from '../core/skills.mjs';
 import { buildLaneEntry, buildSystemdUnits, buildWorkflowYaml, loadGlobalLanesDoc, upsertLaneViaDelegateSetup } from '../setup/lib.mjs';
+import { computeWindow, filterOptions, fitLine, selectMany, visibleLength } from '../setup/ui.mjs';
 
 test('setup helpers build lane entries, quoted workflow yaml without inline expressions, and quoted systemd units', () => {
   assert.deepEqual(
@@ -127,4 +128,54 @@ test('upsertLaneViaDelegateSetup works against the real delegate-setup config.mj
     else process.env.XDG_CONFIG_HOME = origXdg;
     fs.rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test('setup UI windowing and live filtering handle large model lists cleanly', () => {
+  assert.deepEqual(computeWindow(5, 2, 12), { start: 0, end: 5 });
+  assert.deepEqual(computeWindow(100, 0, 12), { start: 0, end: 12 });
+  assert.deepEqual(computeWindow(100, 99, 12), { start: 88, end: 100 });
+  assert.deepEqual(computeWindow(100, 50, 12), { start: 44, end: 56 });
+
+  const opts = [
+    { label: 'opencode/big-pickle', value: 'opencode/big-pickle' },
+    { label: 'opencode/deepseek-v4.1-flash-free', value: 'opencode/deepseek-v4.1-flash-free' },
+    { label: 'anthropic/claude-sonnet-4-6', value: 'anthropic/claude-sonnet-4-6' },
+  ];
+  assert.equal(filterOptions(opts, 'pickle').length, 1);
+  assert.equal(filterOptions(opts, 'opencode free').length, 1);
+  assert.equal(filterOptions(opts, '').length, 3);
+
+  const longAnsi = `\x1b[1m${'x'.repeat(100)}\x1b[0m`;
+  const fitted = fitLine(longAnsi, 80);
+  assert.ok(visibleLength(fitted) <= 79);
+  assert.ok(fitted.endsWith('\x1b[0m'));
+});
+
+test('selectMany non-TTY fallback dedupes and supports minSelected=0', async () => {
+  // Verify non-TTY fallback behavior in subprocess so stdin is cleanly piped
+  const { spawnSync } = await import('node:child_process');
+  const script = `
+    import assert from 'node:assert/strict';
+    import { selectMany } from './setup/ui.mjs';
+    const picked = await selectMany({
+      title: 'Pick repos',
+      options: [{ label: 'a', value: 'a' }, { label: 'b', value: 'b' }],
+      initialSelected: ['stale-item', 'a'],
+      minSelected: 0,
+    });
+    console.log('OUT=' + JSON.stringify(picked));
+  `;
+  const rNone = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    input: '0\n',
+    encoding: 'utf8',
+  });
+  assert.equal(rNone.status, 0);
+  assert.ok(rNone.stdout.trim().endsWith('OUT=[]'));
+
+  const rDup = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
+    input: '1, 1, 2\n',
+    encoding: 'utf8',
+  });
+  assert.equal(rDup.status, 0);
+  assert.ok(rDup.stdout.trim().endsWith('OUT=["a","b"]'));
 });
