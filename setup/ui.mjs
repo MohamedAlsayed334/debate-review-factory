@@ -1,3 +1,5 @@
+import os from 'node:os';
+import path from 'node:path';
 import readline from 'node:readline';
 import readlinePromises from 'node:readline/promises';
 
@@ -51,9 +53,43 @@ export function fitLine(line, maxCols = process.stdout.columns || 80) {
   return `${out}…${hasAnsi ? RESET : ''}`;
 }
 
+/** Shorten long filesystem paths for terminal display (`./...` or `~/...`). */
+export function formatDisplayPath(filePath, cwd = process.cwd(), home = os.homedir()) {
+  if (!filePath) return '';
+  const abs = path.resolve(filePath);
+  const relCwd = path.relative(path.resolve(cwd), abs);
+  if (relCwd === '') return '.';
+  if (!relCwd.startsWith('..') && !path.isAbsolute(relCwd)) {
+    return `.${path.sep}${relCwd}`;
+  }
+  const relHome = path.relative(path.resolve(home), abs);
+  if (relHome === '') return '~';
+  if (!relHome.startsWith('..') && !path.isAbsolute(relHome)) {
+    return `~${path.sep}${relHome}`;
+  }
+  return filePath;
+}
+
+/** Render a clean boxed summary card fitted to the terminal width. */
+export function printBox({ title = '', rows = [] }) {
+  const cols = Math.max(36, Math.min(76, (process.stdout.columns || 80) - 2));
+  const innerWidth = cols - 2;
+  const headerText = title ? `─ ${title} ` : '';
+  const topBar = headerText.length < innerWidth
+    ? `${headerText}${'─'.repeat(innerWidth - headerText.length)}`
+    : '─'.repeat(innerWidth);
+  console.log(fitLine(`${BLUE}╭${topBar}╮${RESET}`));
+  for (const row of rows) {
+    const fitted = fitLine(` ${row}`, innerWidth + 1);
+    const pad = ' '.repeat(Math.max(1, innerWidth - visibleLength(fitted)));
+    console.log(`${BLUE}│${RESET}${fitted}${pad}${BLUE}│${RESET}`);
+  }
+  console.log(fitLine(`${BLUE}╰${'─'.repeat(innerWidth)}╯${RESET}`));
+}
+
 /** Render a clean section banner for multi-step setup progress. */
 export function printBanner(step, total, title) {
-  const cols = Math.max(30, Math.min(68, (process.stdout.columns || 80) - 2));
+  const cols = Math.max(36, Math.min(76, (process.stdout.columns || 80) - 2));
   const label = step && total ? `[${step}/${total}] ${title}` : title;
   const innerWidth = Math.max(label.length + 2, cols - 2);
   const pad = ' '.repeat(Math.max(1, innerWidth - label.length - 1));
@@ -431,11 +467,13 @@ export async function selectMany({
 
 /** Prompt for text input with optional default and validation function. */
 export async function promptInput(promptText, defaultVal = '', validateFn = null) {
+  const cleanPrompt = promptText.replace(/^\n+/, '');
+  if (promptText.startsWith('\n')) console.log('');
   const rl = readlinePromises.createInterface({ input: process.stdin, output: process.stdout });
   try {
     while (true) {
       const suffix = defaultVal ? ` ${DIM}[${defaultVal}]${RESET}` : '';
-      const raw = (await rl.question(`${CYAN}?${RESET} ${BOLD}${promptText}${RESET}${suffix}: `)).trim();
+      const raw = (await rl.question(`${CYAN}?${RESET} ${BOLD}${cleanPrompt}${RESET}${suffix}: `)).trim();
       const val = raw || defaultVal;
       if (!validateFn) return val;
       const err = validateFn(val);
@@ -449,10 +487,12 @@ export async function promptInput(promptText, defaultVal = '', validateFn = null
 
 /** Prompt for yes/no confirmation. */
 export async function promptYesNo(promptText, defaultYes = false) {
+  const cleanPrompt = promptText.replace(/^\n+/, '');
+  if (promptText.startsWith('\n')) console.log('');
   const rl = readlinePromises.createInterface({ input: process.stdin, output: process.stdout });
   try {
     const hint = defaultYes ? 'Y/n' : 'y/N';
-    const raw = (await rl.question(`${CYAN}?${RESET} ${BOLD}${promptText}${RESET} ${DIM}[${hint}]${RESET}: `)).trim().toLowerCase();
+    const raw = (await rl.question(`${CYAN}?${RESET} ${BOLD}${cleanPrompt}${RESET} ${DIM}[${hint}]${RESET}: `)).trim().toLowerCase();
     if (!raw) return defaultYes;
     return raw === 'y' || raw === 'yes';
   } finally {

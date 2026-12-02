@@ -5,7 +5,7 @@ import path from 'node:path';
 import test from 'node:test';
 import { findSkillFile } from '../core/skills.mjs';
 import { buildLaneEntry, buildSystemdUnits, buildWorkflowYaml, loadGlobalLanesDoc, upsertLaneViaDelegateSetup } from '../setup/lib.mjs';
-import { computeWindow, filterOptions, fitLine, selectMany, visibleLength } from '../setup/ui.mjs';
+import { computeWindow, filterOptions, fitLine, formatDisplayPath, selectMany, visibleLength } from '../setup/ui.mjs';
 
 test('setup helpers build lane entries, quoted workflow yaml without inline expressions, and quoted systemd units', () => {
   assert.deepEqual(
@@ -149,6 +149,19 @@ test('setup UI windowing and live filtering handle large model lists cleanly', (
   const fitted = fitLine(longAnsi, 80);
   assert.ok(visibleLength(fitted) <= 79);
   assert.ok(fitted.endsWith('\x1b[0m'));
+
+  assert.equal(
+    formatDisplayPath('/home/u/proj/config/factory.config.json', '/home/u/proj', '/home/u'),
+    './config/factory.config.json'
+  );
+  assert.equal(
+    formatDisplayPath('/home/u/.agents/skills/debate-review', '/home/u/proj', '/home/u'),
+    '~/.agents/skills/debate-review'
+  );
+  assert.equal(
+    formatDisplayPath('/etc/systemd/system/foo.service', '/home/u/proj', '/home/u'),
+    '/etc/systemd/system/foo.service'
+  );
 });
 
 test('selectMany non-TTY fallback dedupes and supports minSelected=0', async () => {

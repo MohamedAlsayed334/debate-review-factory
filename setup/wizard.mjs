@@ -13,7 +13,7 @@ import {
   loadGlobalLanesDoc,
   upsertLaneViaDelegateSetup,
 } from './lib.mjs';
-import { printBanner, promptInput, promptYesNo, selectMany, selectOne } from './ui.mjs';
+import { formatDisplayPath, printBanner, printBox, promptInput, promptYesNo, selectMany, selectOne } from './ui.mjs';
 
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 
@@ -309,12 +309,43 @@ async function configureIdentity(currentIdentity) {
 
 async function configureProfile(existingProfiles, { clis, configScript, initialLanes }) {
   let lanes = initialLanes;
-  const defaultProfileName = Object.keys(existingProfiles).length === 0 ? 'default' : '';
-  const profileName = await promptInput(
-    'Profile name (lowercase letters, digits, hyphens)',
-    defaultProfileName,
-    (v) => (PROFILE_NAME_RE.test(v) ? null : 'must match ^[a-z0-9][a-z0-9-]{0,40}$')
-  );
+  const existingNames = Object.keys(existingProfiles);
+  let profileName = '';
+
+  if (existingNames.length > 0) {
+    const choice = await selectOne({
+      title: 'Choose profile to configure',
+      options: [
+        ...existingNames.map((name) => {
+          const p = existingProfiles[name];
+          return {
+            label: `Edit "${name}" (${p.mainLane} vs ${p.debateLane}, ${p.onFindings})`,
+            value: name,
+          };
+        }),
+        { label: 'Create a new profile', value: '__new__' },
+      ],
+    });
+    if (choice !== '__new__') {
+      profileName = choice;
+    }
+  }
+
+  if (!profileName) {
+    let suggested = 'default';
+    if (existingProfiles[suggested]) {
+      let n = 2;
+      while (existingProfiles[`profile-${n}`]) n += 1;
+      suggested = `profile-${n}`;
+    }
+    profileName = await promptInput(
+      'Profile name (lowercase letters, digits, hyphens)',
+      suggested,
+      (v) => (PROFILE_NAME_RE.test(v) ? null : 'must match ^[a-z0-9][a-z0-9-]{0,40}$')
+    );
+  }
+
+  const prevProfile = existingProfiles[profileName] || {};
 
   const mainSel = await selectOrCreateLane('main', { clis, configScript, lanes });
   lanes = mainSel.lanes;
@@ -332,6 +363,7 @@ async function configureProfile(existingProfiles, { clis, configScript, initialL
       { label: 'comment — post review comment only (never block merge)', value: 'comment' },
       { label: 'block — post review comment + set failing GitHub status', value: 'block' },
     ],
+    initialIndex: prevProfile.onFindings === 'block' ? 1 : 0,
   });
 
   const onTooLarge = await selectOne({
@@ -340,9 +372,10 @@ async function configureProfile(existingProfiles, { clis, configScript, initialL
       { label: 'warn — skip review, post split advice comment, set non-blocking status (success / neutral)', value: 'warn' },
       { label: 'block — skip review, post split advice comment, set failure status', value: 'block' },
     ],
+    initialIndex: prevProfile.onTooLarge === 'block' ? 1 : 0,
   });
 
-  const commentOnTooLarge = await promptYesNo('Post a PR comment advising to split huge PRs?', true);
+  const commentOnTooLarge = await promptYesNo('Post a PR comment advising to split huge PRs?', prevProfile.commentOnTooLarge ?? true);
 
   if (await promptYesNo('Run `review-pr.mjs --check` right now to test both lanes?', true)) {
     const reviewScript = resolveReviewScript(null);
@@ -515,9 +548,9 @@ function writeGeneratedDeploymentFiles(config, configPath, runnerLabel) {
     fs.writeFileSync(timerFile, units.timer);
 
     console.log('\n--- Next step (Polling / systemd) ---');
-    console.log(`Run these commands as a user with sudo on your VPS (configured for user "${user}"):`);
-    console.log(`  sudo cp "${serviceFile}" /etc/systemd/system/`);
-    console.log(`  sudo cp "${timerFile}" /etc/systemd/system/`);
+    console.log(`Run these commands on your VPS (configured for user "${user}"):`);
+    console.log(`  sudo cp "${formatDisplayPath(serviceFile)}" /etc/systemd/system/`);
+    console.log(`  sudo cp "${formatDisplayPath(timerFile)}" /etc/systemd/system/`);
     console.log('  sudo systemctl daemon-reload');
     console.log('  sudo systemctl enable --now debate-review-poller.timer');
   }
@@ -527,9 +560,34 @@ function writeGeneratedDeploymentFiles(config, configPath, runnerLabel) {
     fs.writeFileSync(workflowPath, buildWorkflowYaml({ factoryDir, configPath, runnerLabel }));
 
     console.log('\n--- Next step (CI / self-hosted runner) ---');
-    console.log(`1. Copy "${workflowPath}" into .github/workflows/debate-review.yml in each CI-enabled repo.`);
+    console.log(`1. Copy "${formatDisplayPath(workflowPath)}" into .github/workflows/debate-review.yml in each CI-enabled repo.`);
     console.log('2. Register a GitHub Actions self-hosted runner on this VPS as the same OS user so it can read skills and config.');
   }
+}
+
+function printConfigSummaryCard(config, configPath) {
+  const idStr = config.identity?.mode === 'github-app'
+    ? `github-app (appId=${config.identity.appId}, install=${config.identity.installationId})`
+    : 'gh CLI account';
+  const rows = [
+    `Config   : ${formatDisplayPath(configPath)}`,
+    `Identity : ${idStr}`,
+    `Defaults : dailyLimit=${config.defaults?.dailyLimit ?? 10}, debounce=${config.defaults?.debounceSec ?? 120}s, maxFiles=${config.defaults?.maxChangedFiles ?? 150}`,
+    'Profiles :',
+  ];
+  for (const [name, p] of Object.entries(config.profiles)) {
+    rows.push(`  • ${name}: ${p.mainLane} vs ${p.debateLane} | findings=${p.onFindings} | too-large=${p.onTooLarge || 'warn'}`);
+  }
+  const repoEntries = Object.entries(config.repos);
+  rows.push(`Repos (${repoEntries.length}) :`);
+  if (repoEntries.length === 0) {
+    rows.push('  (none configured)');
+  } else {
+    for (const [repo, r] of repoEntries) {
+      rows.push(`  • ${repo}: ${r.trigger} | profile=${r.profile} | authors=${r.authors.join(',')}`);
+    }
+  }
+  printBox({ title: 'Configuration Summary', rows });
 }
 
 async function main() {
@@ -542,21 +600,22 @@ async function main() {
   }
 
   let { configScript, lanes } = loadGlobalLanes();
+  const shortCfgPath = formatDisplayPath(opts.configPath);
 
   let config = createStarterConfig();
   if (fs.existsSync(opts.configPath)) {
-    const keep = await promptYesNo(`Found existing config at ${opts.configPath}. Edit/add to it?`, true);
+    const keep = await promptYesNo(`Found existing config at ${shortCfgPath}. Edit/add to it?`, true);
     if (keep) {
       let existingRaw;
       try {
         existingRaw = JSON.parse(fs.readFileSync(opts.configPath, 'utf8'));
         validateConfig(existingRaw, opts.configPath);
       } catch (err) {
-        throw new Error(`Existing config at ${opts.configPath} is invalid: ${err.message}`);
+        throw new Error(`Existing config at ${shortCfgPath} is invalid: ${err.message}`);
       }
       config = existingRaw;
     } else {
-      console.log(`Starting fresh configuration (will overwrite ${opts.configPath} only if you confirm at the end).`);
+      console.log(`Starting fresh configuration (will overwrite ${shortCfgPath} only if you confirm at the end).`);
     }
   }
 
@@ -585,9 +644,13 @@ async function main() {
 
   printBanner(4, 4, 'Review & Save');
   const validated = validateConfig(config, opts.configPath);
-  console.log(JSON.stringify(config, null, 2));
+  printConfigSummaryCard(config, opts.configPath);
 
-  if (!(await promptYesNo(`\nWrite configuration to ${opts.configPath}?`, true))) {
+  if (await promptYesNo('View raw JSON before saving?', false)) {
+    console.log(JSON.stringify(config, null, 2));
+  }
+
+  if (!(await promptYesNo(`Write configuration to ${shortCfgPath}?`, true))) {
     console.log('Aborted without writing.');
     return;
   }
@@ -595,13 +658,15 @@ async function main() {
   fs.mkdirSync(path.dirname(opts.configPath), { recursive: true });
   fs.writeFileSync(opts.configPath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
   const repoCount = Object.keys(validated.repos).length;
-  console.log(`✓ Saved ${opts.configPath} (${repoCount} repo(s) configured)`);
+  console.log(`✓ Saved ${shortCfgPath} (${repoCount} repo(s) configured)`);
 
   writeGeneratedDeploymentFiles(validated, opts.configPath, runnerLabel);
   if (repoCount === 0) {
     console.log('\n! No repositories configured yet — re-run `npm run setup` and press Space to check at least one repo.');
   } else {
-    console.log('\nTest now with: npm run poll -- --dry-run');
+    console.log('\nNext commands:');
+    console.log('  npm run poll -- --dry-run   # preview reviews in terminal (posts nothing)');
+    console.log('  npm run poll                # post reviews & statuses on GitHub');
   }
 }
 
