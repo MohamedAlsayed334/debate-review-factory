@@ -8,6 +8,8 @@ const BOLD = '\x1b[1m';
 const DIM = '\x1b[2m';
 const CYAN = '\x1b[36m';
 const GREEN = '\x1b[32m';
+const YELLOW = '\x1b[33m';
+const BLUE = '\x1b[34m';
 const RESET = '\x1b[0m';
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
 
@@ -47,6 +49,19 @@ export function fitLine(line, maxCols = process.stdout.columns || 80) {
     i += 1;
   }
   return `${out}…${hasAnsi ? RESET : ''}`;
+}
+
+/** Render a clean section banner for multi-step setup progress. */
+export function printBanner(step, total, title) {
+  const cols = Math.max(30, Math.min(68, (process.stdout.columns || 80) - 2));
+  const label = step && total ? `[${step}/${total}] ${title}` : title;
+  const innerWidth = Math.max(label.length + 2, cols - 2);
+  const pad = ' '.repeat(Math.max(1, innerWidth - label.length - 1));
+  const bar = '─'.repeat(innerWidth);
+  console.log('');
+  console.log(fitLine(`${BLUE}╭${bar}╮${RESET}`));
+  console.log(fitLine(`${BLUE}│${RESET} ${BOLD}${label}${RESET}${pad}${BLUE}│${RESET}`));
+  console.log(fitLine(`${BLUE}╰${bar}╯${RESET}`));
 }
 
 /**
@@ -173,7 +188,7 @@ function runRawMenu({ render, onKey }) {
 async function fallbackNumberedSelect({ title, options, initialIndex = 0 }) {
   const rl = readlinePromises.createInterface({ input: process.stdin, output: process.stdout });
   try {
-    console.log(`\n${title}`);
+    console.log(`\n? ${title}`);
     for (let i = 0; i < options.length; i += 1) {
       console.log(`  ${i + 1}) ${options[i].label}`);
     }
@@ -211,25 +226,27 @@ export async function selectOne({ title, options, initialIndex = 0, searchable =
       const filtered = getFiltered();
       if (cursor >= filtered.length) cursor = Math.max(0, filtered.length - 1);
       const { start, end } = computeWindow(filtered.length, cursor, pageSize);
-      const hint = searchable
-        ? `${DIM}(type to filter, ↑/↓ move, Enter select)${RESET}`
-        : `${DIM}(↑/↓ move, Enter select)${RESET}`;
-      const lines = [`${BOLD}${title}${RESET} ${hint}`];
+      const lines = [`${CYAN}?${RESET} ${BOLD}${title}${RESET}`];
       if (searchable) {
-        lines.push(`  ${CYAN}Filter:${RESET} ${query} ${DIM}(${filtered.length}/${options.length})${RESET}`);
+        const cursorBar = query ? `${query}` : `${DIM}type to filter...${RESET}`;
+        lines.push(`  ${BLUE}Filter:${RESET} ${cursorBar}  ${DIM}(${filtered.length}/${options.length})${RESET}`);
       }
       if (filtered.length === 0) {
-        lines.push(`  ${DIM}(no matches — press Backspace)${RESET}`);
+        lines.push(`  ${YELLOW}(no matches — press Backspace)${RESET}`);
       } else {
-        if (start > 0) lines.push(`  ${DIM}... ${start} more above ...${RESET}`);
+        if (start > 0) lines.push(`  ${DIM}  ↑ ${start} more above${RESET}`);
         for (let i = start; i < end; i += 1) {
           const active = i === cursor;
           const prefix = active ? `${CYAN}❯${RESET}` : ' ';
-          const label = active ? `${BOLD}${filtered[i].label}${RESET}` : filtered[i].label;
+          const label = active ? `${CYAN}${BOLD}${filtered[i].label}${RESET}` : filtered[i].label;
           lines.push(`  ${prefix} ${label}`);
         }
-        if (end < filtered.length) lines.push(`  ${DIM}... ${filtered.length - end} more below ...${RESET}`);
+        if (end < filtered.length) lines.push(`  ${DIM}  ↓ ${filtered.length - end} more below${RESET}`);
       }
+      const footer = searchable
+        ? '↑/↓ move · type to filter · Backspace clear · Enter select'
+        : '↑/↓ move · Enter select';
+      lines.push(`  ${DIM}${footer}${RESET}`);
       return lines;
     },
     onKey(str, key) {
@@ -257,10 +274,10 @@ export async function selectOne({ title, options, initialIndex = 0, searchable =
           cursor = 0;
           return null;
         }
-      } else {
-        if (str === 'k' && filtered.length > 0) {
+      } else if (filtered.length > 0) {
+        if (str === 'k') {
           cursor = (cursor - 1 + filtered.length) % filtered.length;
-        } else if (str === 'j' && filtered.length > 0) {
+        } else if (str === 'j') {
           cursor = (cursor + 1) % filtered.length;
         }
       }
@@ -269,15 +286,22 @@ export async function selectOne({ title, options, initialIndex = 0, searchable =
   });
 
   const chosen = options.find((o) => o.value === selected);
-  console.log(`${BOLD}${title}:${RESET} ${GREEN}${chosen ? chosen.label : String(selected)}${RESET}`);
+  console.log(`${GREEN}✓${RESET} ${BOLD}${title}:${RESET} ${CYAN}${chosen ? chosen.label : String(selected)}${RESET}`);
   return selected;
 }
 
 /**
- * Interactive multi-select checkbox menu (Space toggles, Enter confirms).
+ * Interactive multi-select checkbox menu (Space/Tab toggles, optional live search, Enter confirms).
  * Falls back to comma-separated numbers when not a TTY.
  */
-export async function selectMany({ title, options, initialSelected = [], minSelected = 1, pageSize = 12 }) {
+export async function selectMany({
+  title,
+  options,
+  initialSelected = [],
+  minSelected = 1,
+  searchable = false,
+  pageSize = 12,
+}) {
   if (options.length === 0) throw new Error(`No options available for: ${title}`);
   const validValues = new Set(options.map((o) => o.value));
   const initialChecked = initialSelected.filter((v) => validValues.has(v));
@@ -285,7 +309,7 @@ export async function selectMany({ title, options, initialSelected = [], minSele
   if (!isInteractiveTty()) {
     const rl = readlinePromises.createInterface({ input: process.stdin, output: process.stdout });
     try {
-      console.log(`\n${title} (comma-separated numbers${minSelected === 0 ? ', or 0 for none' : ''})`);
+      console.log(`\n? ${title} (comma-separated numbers${minSelected === 0 ? ', or 0 for none' : ''})`);
       for (let i = 0; i < options.length; i += 1) {
         const mark = initialChecked.includes(options[i].value) ? '*' : ' ';
         console.log(`  ${i + 1}) [${mark}] ${options[i].label}`);
@@ -309,59 +333,99 @@ export async function selectMany({ title, options, initialSelected = [], minSele
   }
 
   let cursor = 0;
+  let query = '';
   const checked = new Set(initialChecked);
   let errorMsg = '';
 
+  const getFiltered = () => (searchable ? filterOptions(options, query) : options);
+
   const picked = await runRawMenu({
     render() {
-      const { start, end } = computeWindow(options.length, cursor, pageSize);
-      const lines = [`${BOLD}${title}${RESET} ${DIM}(↑/↓ move, Space toggle, a all, Enter confirm)${RESET}`];
-      if (start > 0) lines.push(`  ${DIM}... ${start} more above ...${RESET}`);
-      for (let i = start; i < end; i += 1) {
-        const opt = options[i];
-        const active = i === cursor;
-        const mark = checked.has(opt.value) ? `${GREEN}[x]${RESET}` : '[ ]';
-        const pointer = active ? `${CYAN}❯${RESET}` : ' ';
-        const label = active ? `${BOLD}${opt.label}${RESET}` : opt.label;
-        lines.push(`  ${pointer} ${mark} ${label}`);
+      const filtered = getFiltered();
+      if (cursor >= filtered.length) cursor = Math.max(0, filtered.length - 1);
+      const { start, end } = computeWindow(filtered.length, cursor, pageSize);
+      const lines = [`${CYAN}?${RESET} ${BOLD}${title}${RESET}`];
+      if (searchable) {
+        const cursorBar = query ? `${query}` : `${DIM}type to filter...${RESET}`;
+        lines.push(`  ${BLUE}Filter:${RESET} ${cursorBar}  ${DIM}(${filtered.length}/${options.length})${RESET}`);
       }
-      if (end < options.length) lines.push(`  ${DIM}... ${options.length - end} more below ...${RESET}`);
-      if (errorMsg) lines.push(`  ${CYAN}${errorMsg}${RESET}`);
+      if (filtered.length === 0) {
+        lines.push(`  ${YELLOW}(no matches — press Backspace)${RESET}`);
+      } else {
+        if (start > 0) lines.push(`  ${DIM}  ↑ ${start} more above${RESET}`);
+        for (let i = start; i < end; i += 1) {
+          const opt = filtered[i];
+          const active = i === cursor;
+          const isChecked = checked.has(opt.value);
+          const mark = isChecked ? `${GREEN}[✓]${RESET}` : `${DIM}[ ]${RESET}`;
+          const pointer = active ? `${CYAN}❯${RESET}` : ' ';
+          const label = active ? `${CYAN}${BOLD}${opt.label}${RESET}` : opt.label;
+          lines.push(`  ${pointer} ${mark} ${label}`);
+        }
+        if (end < filtered.length) lines.push(`  ${DIM}  ↓ ${filtered.length - end} more below${RESET}`);
+      }
+      const selectedLabels = options.filter((o) => checked.has(o.value)).map((o) => o.label);
+      const summary = selectedLabels.length > 0 ? selectedLabels.join(', ') : 'none yet';
+      lines.push(`  ${GREEN}Checked (${selectedLabels.length}):${RESET} ${summary}`);
+      const footer = searchable
+        ? '↑/↓ move · Space/Tab toggle · type to filter · Ctrl+A all · Enter confirm'
+        : '↑/↓ move · Space/Tab toggle · a all · Enter confirm';
+      lines.push(`  ${DIM}${footer}${RESET}`);
+      if (errorMsg) lines.push(`  ${YELLOW}! ${errorMsg}${RESET}`);
       return lines;
     },
     onKey(str, key) {
       errorMsg = '';
-      if (key.name === 'up' || str === 'k') {
-        cursor = (cursor - 1 + options.length) % options.length;
+      const filtered = getFiltered();
+      if (key.name === 'up' || (!searchable && str === 'k')) {
+        if (filtered.length > 0) cursor = (cursor - 1 + filtered.length) % filtered.length;
         return null;
       }
-      if (key.name === 'down' || str === 'j') {
-        cursor = (cursor + 1) % options.length;
+      if (key.name === 'down' || (!searchable && str === 'j')) {
+        if (filtered.length > 0) cursor = (cursor + 1) % filtered.length;
         return null;
       }
-      if (key.name === 'space') {
-        const val = options[cursor].value;
-        if (checked.has(val)) checked.delete(val);
-        else checked.add(val);
+      if (key.name === 'space' || key.name === 'tab') {
+        if (filtered.length > 0) {
+          const val = filtered[cursor].value;
+          if (checked.has(val)) checked.delete(val);
+          else checked.add(val);
+        }
         return null;
       }
-      if (str === 'a') {
-        if (checked.size === options.length) checked.clear();
-        else for (const o of options) checked.add(o.value);
+      if ((searchable && key.ctrl && key.name === 'a') || (!searchable && str === 'a')) {
+        const allChecked = filtered.length > 0 && filtered.every((o) => checked.has(o.value));
+        if (allChecked) {
+          for (const o of filtered) checked.delete(o.value);
+        } else {
+          for (const o of filtered) checked.add(o.value);
+        }
         return null;
       }
       if (key.name === 'return' || key.name === 'enter') {
         if (checked.size < minSelected) {
-          errorMsg = `Select at least ${minSelected} item(s) with Space first.`;
+          errorMsg = `Press Space to check at least ${minSelected} item(s) first.`;
           return null;
         }
         return { done: true, value: options.filter((o) => checked.has(o.value)).map((o) => o.value) };
+      }
+      if (searchable) {
+        if (key.name === 'backspace') {
+          query = query.slice(0, -1);
+          cursor = 0;
+          return null;
+        }
+        if (str && !key.ctrl && !key.meta && /^[^\x00-\x20\x7f]+$/.test(str)) {
+          query += str;
+          cursor = 0;
+          return null;
+        }
       }
       return null;
     },
   });
 
-  console.log(`${BOLD}${title}:${RESET} ${GREEN}${picked.length} selected${RESET}`);
+  console.log(`${GREEN}✓${RESET} ${BOLD}${title}:${RESET} ${CYAN}${picked.length} selected${RESET}`);
   return picked;
 }
 
@@ -370,13 +434,13 @@ export async function promptInput(promptText, defaultVal = '', validateFn = null
   const rl = readlinePromises.createInterface({ input: process.stdin, output: process.stdout });
   try {
     while (true) {
-      const suffix = defaultVal ? ` [${defaultVal}]` : '';
-      const raw = (await rl.question(`${promptText}${suffix}: `)).trim();
+      const suffix = defaultVal ? ` ${DIM}[${defaultVal}]${RESET}` : '';
+      const raw = (await rl.question(`${CYAN}?${RESET} ${BOLD}${promptText}${RESET}${suffix}: `)).trim();
       const val = raw || defaultVal;
       if (!validateFn) return val;
       const err = validateFn(val);
       if (!err) return val;
-      console.log(`Invalid input: ${err}`);
+      console.log(`  ${YELLOW}! Invalid input: ${err}${RESET}`);
     }
   } finally {
     rl.close();
@@ -388,7 +452,7 @@ export async function promptYesNo(promptText, defaultYes = false) {
   const rl = readlinePromises.createInterface({ input: process.stdin, output: process.stdout });
   try {
     const hint = defaultYes ? 'Y/n' : 'y/N';
-    const raw = (await rl.question(`${promptText} [${hint}]: `)).trim().toLowerCase();
+    const raw = (await rl.question(`${CYAN}?${RESET} ${BOLD}${promptText}${RESET} ${DIM}[${hint}]${RESET}: `)).trim().toLowerCase();
     if (!raw) return defaultYes;
     return raw === 'y' || raw === 'yes';
   } finally {

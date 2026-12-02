@@ -13,7 +13,7 @@ import {
   loadGlobalLanesDoc,
   upsertLaneViaDelegateSetup,
 } from './lib.mjs';
-import { promptInput, promptYesNo, selectMany, selectOne } from './ui.mjs';
+import { printBanner, promptInput, promptYesNo, selectMany, selectOne } from './ui.mjs';
 
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 
@@ -403,30 +403,35 @@ async function configureRepos(config, defaultAuthor) {
 
   if (ghRepos.length > 0) {
     const picked = await selectMany({
-      title: 'Check repositories to configure (Space toggles; uncheck to remove)',
+      title: 'Check repositories to configure',
       options: [
         ...ghRepos.map((r) => ({ label: r, value: r })),
         { label: '(enter additional OWNER/REPO manually)', value: '__manual__' },
+        { label: '(skip / keep existing repositories unchanged)', value: '__skip__' },
       ],
       initialSelected: Object.keys(config.repos).filter((r) => ghRepos.includes(r)),
-      minSelected: 0,
+      minSelected: Object.keys(config.repos).length === 0 ? 1 : 0,
+      searchable: true,
     });
-    for (const r of picked) {
-      if (r !== '__manual__' && !seen.has(r)) {
-        selectedRepos.push(r);
-        seen.add(r);
+    const skipRepos = picked.length === 1 && picked[0] === '__skip__';
+    if (!skipRepos) {
+      for (const r of picked) {
+        if (r !== '__manual__' && r !== '__skip__' && !seen.has(r)) {
+          selectedRepos.push(r);
+          seen.add(r);
+        }
       }
-    }
-    if (picked.includes('__manual__')) {
-      selectedRepos.push(...(await promptManualRepos(seen)));
-    }
+      if (picked.includes('__manual__')) {
+        selectedRepos.push(...(await promptManualRepos(seen)));
+      }
 
-    const uncheckedExisting = Object.keys(config.repos).filter(
-      (r) => ghRepos.includes(r) && !seen.has(r)
-    );
-    if (uncheckedExisting.length > 0) {
-      if (await promptYesNo(`Remove unchecked repo(s) from config (${uncheckedExisting.join(', ')})?`, true)) {
-        for (const r of uncheckedExisting) delete config.repos[r];
+      const uncheckedExisting = Object.keys(config.repos).filter(
+        (r) => ghRepos.includes(r) && !seen.has(r)
+      );
+      if (uncheckedExisting.length > 0) {
+        if (await promptYesNo(`Remove unchecked repo(s) from config (${uncheckedExisting.join(', ')})?`, true)) {
+          for (const r of uncheckedExisting) delete config.repos[r];
+        }
       }
     }
   } else {
@@ -555,14 +560,17 @@ async function main() {
     }
   }
 
+  printBanner(1, 4, 'GitHub Authentication');
   config.identity = await configureIdentity(config.identity);
 
+  printBanner(2, 4, 'Reviewer Lanes & Profile');
   do {
     const profRes = await configureProfile(config.profiles, { clis, configScript, initialLanes: lanes });
     lanes = profRes.lanes;
     config.profiles[profRes.profileName] = profRes.profile;
   } while (await promptYesNo('Add or edit another profile?', false));
 
+  printBanner(3, 4, 'Repositories & Triggers (poll / ci / both)');
   const defaultAuthor = getGhLogin();
   await configureRepos(config, defaultAuthor);
 
@@ -575,8 +583,8 @@ async function main() {
     );
   }
 
+  printBanner(4, 4, 'Review & Save');
   const validated = validateConfig(config, opts.configPath);
-  console.log('\n--- Final configuration preview ---');
   console.log(JSON.stringify(config, null, 2));
 
   if (!(await promptYesNo(`\nWrite configuration to ${opts.configPath}?`, true))) {
@@ -586,10 +594,15 @@ async function main() {
 
   fs.mkdirSync(path.dirname(opts.configPath), { recursive: true });
   fs.writeFileSync(opts.configPath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
-  console.log(`✓ Saved ${opts.configPath} (${Object.keys(validated.repos).length} repo(s) configured)`);
+  const repoCount = Object.keys(validated.repos).length;
+  console.log(`✓ Saved ${opts.configPath} (${repoCount} repo(s) configured)`);
 
   writeGeneratedDeploymentFiles(validated, opts.configPath, runnerLabel);
-  console.log('\nTest now with: npm run poll -- --dry-run');
+  if (repoCount === 0) {
+    console.log('\n! No repositories configured yet — re-run `npm run setup` and press Space to check at least one repo.');
+  } else {
+    console.log('\nTest now with: npm run poll -- --dry-run');
+  }
 }
 
 main().catch((err) => {
