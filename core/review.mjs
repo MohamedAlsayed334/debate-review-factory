@@ -5,12 +5,13 @@ import { promisify } from 'node:util';
 import { resolveRepo } from './config.mjs';
 import { checkEligible } from './eligibility.mjs';
 import { runReview } from './runner.mjs';
+import { postHostedReview, runSandboxReview } from './sandbox.mjs';
 import { claim, countToday, prStateDir, readResult, release, writeResult } from './state.mjs';
 import { decideStatus, postTooLargeComment, setStatus, summarizeReview } from './status.mjs';
 
 const execFileAsync = promisify(execFile);
 const GH_TIMEOUT_MS = 30_000;
-const PR_FIELDS = 'number,url,headRefOid,isDraft,isCrossRepository,author,changedFiles,state';
+const PR_FIELDS = 'number,url,headRefOid,baseRefOid,isDraft,isCrossRepository,author,changedFiles,state';
 
 async function fetchPR(repo, prNumber, env) {
   const { stdout } = await execFileAsync(
@@ -265,6 +266,75 @@ async function publishWithOutbox({ stateDir, canonicalRepo, prNumber, headSha, r
   }
 }
 
+async function markAlreadyReviewed({
+  repoCfg,
+  canonicalRepo,
+  prNumber,
+  headSha,
+  prevAttempts,
+  startedAt,
+  checkRunId,
+  ghEnv,
+  log,
+}) {
+  await publishWithOutbox({
+    stateDir: repoCfg.stateDir,
+    canonicalRepo,
+    prNumber,
+    headSha,
+    record: { status: 'done', attempts: prevAttempts + 1, reason: 'already-reviewed', startedAt },
+    decision: decideStatus({ outcome: 'already-reviewed', identityMode: repoCfg.identity.mode }),
+    identityMode: repoCfg.identity.mode,
+    checkRunId,
+    ghEnv,
+    log,
+  });
+  log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: already reviewed`);
+  return { outcome: 'done', reason: 'already-reviewed' };
+}
+
+async function recordRunFailure({
+  repoCfg,
+  canonicalRepo,
+  prNumber,
+  headSha,
+  attempts,
+  reason,
+  stderrTail,
+  startedAt,
+  checkRunId,
+  ghEnv,
+  log,
+}) {
+  const record = {
+    status: 'failed',
+    attempts,
+    reason,
+    stderrTail,
+    startedAt,
+    checkRunId,
+    statusPosted: attempts < repoCfg.limits.maxAttempts,
+  };
+  writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, record);
+
+  if (attempts >= repoCfg.limits.maxAttempts) {
+    await publishWithOutbox({
+      stateDir: repoCfg.stateDir,
+      canonicalRepo,
+      prNumber,
+      headSha,
+      record,
+      decision: decideStatus({ outcome: 'failed', identityMode: repoCfg.identity.mode }),
+      identityMode: repoCfg.identity.mode,
+      checkRunId,
+      ghEnv,
+      log,
+    });
+  }
+  log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: failed (${reason}, attempt ${attempts}/${repoCfg.limits.maxAttempts})`);
+  return { outcome: 'failed', reason, attempts };
+}
+
 /**
  * Evaluate a single PR and run `review-pr.mjs` if eligible, claiming its head SHA atomically.
  * Shared by both `poll.mjs` and `ci-run.mjs`.
@@ -291,7 +361,8 @@ export async function reviewIfEligible({
     return { outcome: 'trigger-mismatch' };
   }
 
-  assertValidReviewScript(repoCfg.reviewScript);
+  const sandboxMode = repoCfg.sandbox?.mode ?? 'host';
+  if (sandboxMode !== 'docker') assertValidReviewScript(repoCfg.reviewScript);
 
   const canonicalRepo = repoCfg.repo;
   const identityMode = repoCfg.identity.mode;
@@ -353,17 +424,34 @@ export async function reviewIfEligible({
     const freshAuth = getAuthEnv ? await getAuthEnv() : authEnv;
     const childEnv = { ...repoCfg.profile.env, ...(freshAuth ?? {}) };
 
-    const { promise, cancel } = runReview({
-      script: repoCfg.reviewScript,
-      prUrl: pr.url,
-      mainLane: repoCfg.profile.mainLane,
-      debateLane: repoCfg.profile.debateLane,
-      env: childEnv,
-      dryRun,
-      outDir,
-      stageTimeoutSec: repoCfg.limits.stageTimeoutSec,
-      timeoutSec: repoCfg.limits.reviewTimeoutSec,
-    });
+    const runner = sandboxMode === 'docker'
+      ? runSandboxReview({
+        repo: canonicalRepo,
+        prNumber,
+        headSha,
+        baseSha: pr.baseRefOid ?? null,
+        mainLane: repoCfg.profile.mainLane,
+        debateLane: repoCfg.profile.debateLane,
+        sandbox: repoCfg.sandbox,
+        env: repoCfg.profile.env,
+        ghEnv,
+        outDir,
+        stageTimeoutSec: repoCfg.limits.stageTimeoutSec,
+        timeoutSec: repoCfg.limits.reviewTimeoutSec,
+        log,
+      })
+      : runReview({
+        script: repoCfg.reviewScript,
+        prUrl: pr.url,
+        mainLane: repoCfg.profile.mainLane,
+        debateLane: repoCfg.profile.debateLane,
+        env: childEnv,
+        dryRun,
+        outDir,
+        stageTimeoutSec: repoCfg.limits.stageTimeoutSec,
+        timeoutSec: repoCfg.limits.reviewTimeoutSec,
+      });
+    const { promise, cancel } = runner;
     activeCancel = cancel;
 
     if (!dryRun && watchIntervalMs > 0) {
@@ -426,6 +514,13 @@ export async function reviewIfEligible({
     }
 
     if (dryRun) {
+      if (sandboxMode === 'docker' && runRes.exitCode === 0) {
+        const runJson = safeReadRunJson(outDir);
+        const printed = runJson
+          ? await postHostedReview({ repo: canonicalRepo, prNumber, runJson, ghEnv, dryRun: true, log })
+          : { outcome: 'failed', error: 'sandboxed run did not write run.json' };
+        if (printed.outcome === 'failed') log(`dry-run: ${printed.error}`);
+      }
       log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: dry-run finished (exit ${runRes.exitCode})`);
       return {
         outcome: runRes.exitCode === 0 ? 'dry-run-ok' : 'dry-run-failed',
@@ -452,6 +547,38 @@ export async function reviewIfEligible({
         });
         log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: superseded (reviewed head moved)`);
         return { outcome: 'superseded' };
+      }
+
+      if (sandboxMode === 'docker') {
+        const posted = await postHostedReview({ repo: canonicalRepo, prNumber, runJson, ghEnv, log });
+        if (posted.outcome === 'already-reviewed') {
+          return markAlreadyReviewed({
+            repoCfg,
+            canonicalRepo,
+            prNumber,
+            headSha,
+            prevAttempts,
+            startedAt,
+            checkRunId,
+            ghEnv,
+            log,
+          });
+        }
+        if (posted.outcome !== 'posted') {
+          return recordRunFailure({
+            repoCfg,
+            canonicalRepo,
+            prNumber,
+            headSha,
+            attempts: prevAttempts + 1,
+            reason: `post-failed: ${posted.error ?? 'unknown'}`,
+            stderrTail: runRes.stderrTail,
+            startedAt,
+            checkRunId,
+            ghEnv,
+            log,
+          });
+        }
       }
 
       let counts;
@@ -496,51 +623,32 @@ export async function reviewIfEligible({
     }
 
     if (runRes.exitCode === 3) {
-      await publishWithOutbox({
-        stateDir: repoCfg.stateDir,
+      return markAlreadyReviewed({
+        repoCfg,
         canonicalRepo,
         prNumber,
         headSha,
-        record: { status: 'done', attempts: prevAttempts + 1, reason: 'already-reviewed', startedAt },
-        decision: decideStatus({ outcome: 'already-reviewed', identityMode }),
-        identityMode,
+        prevAttempts,
+        startedAt,
         checkRunId,
         ghEnv,
         log,
       });
-      log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: already reviewed`);
-      return { outcome: 'done', reason: 'already-reviewed' };
     }
 
-    const attempts = prevAttempts + 1;
-    const reason = runRes.timedOut ? 'timeout' : `exit-${runRes.exitCode}`;
-    const record = {
-      status: 'failed',
-      attempts,
-      reason,
+    return recordRunFailure({
+      repoCfg,
+      canonicalRepo,
+      prNumber,
+      headSha,
+      attempts: prevAttempts + 1,
+      reason: runRes.timedOut ? 'timeout' : `exit-${runRes.exitCode}`,
       stderrTail: runRes.stderrTail,
       startedAt,
       checkRunId,
-      statusPosted: attempts < repoCfg.limits.maxAttempts,
-    };
-    writeResult(repoCfg.stateDir, canonicalRepo, prNumber, headSha, record);
-
-    if (attempts >= repoCfg.limits.maxAttempts) {
-      await publishWithOutbox({
-        stateDir: repoCfg.stateDir,
-        canonicalRepo,
-        prNumber,
-        headSha,
-        record,
-        decision: decideStatus({ outcome: 'failed', identityMode }),
-        identityMode,
-        checkRunId,
-        ghEnv,
-        log,
-      });
-    }
-    log(`${canonicalRepo}#${prNumber}@${headSha.slice(0, 7)}: failed (${reason}, attempt ${attempts}/${repoCfg.limits.maxAttempts})`);
-    return { outcome: 'failed', reason, attempts };
+      ghEnv,
+      log,
+    });
   } finally {
     if (watchTimer) clearInterval(watchTimer);
     process.removeListener('SIGINT', onSignal);

@@ -148,3 +148,86 @@ test('config accepts valid github-app identity and normalizes numeric IDs to str
     privateKeyPath: '/etc/drf/app.pem',
   });
 });
+
+test('sandbox defaults to host and docker validates/normalizes image, network, mounts', () => {
+  const cfg = makeValidConfig();
+  const defaulted = validateConfig(cfg);
+  assert.deepEqual(defaulted.defaults.sandbox, { mode: 'host' });
+  assert.deepEqual(resolveRepo(defaulted, 'Alice/My-Repo').sandbox, { mode: 'host' });
+
+  cfg.defaults.sandbox = {
+    mode: 'docker',
+    network: 'none',
+    extraMounts: ['/host/cache:/cache:ro', '/host/scratch:/scratch:rw'],
+  };
+  const dockerCfg = validateConfig(cfg);
+  assert.deepEqual(dockerCfg.defaults.sandbox, {
+    mode: 'docker',
+    image: 'debate-review-sandbox:latest',
+    network: 'none',
+    extraMounts: ['/host/cache:/cache:ro', '/host/scratch:/scratch:rw'],
+  });
+
+  const resolved = resolveRepo(dockerCfg, 'alice/my-repo');
+  assert.equal(resolved.sandbox.mode, 'docker');
+  assert.equal(resolved.sandbox.image, 'debate-review-sandbox:latest');
+  assert.equal(resolved.sandbox.network, 'none');
+  // resolveRepo hands out a copy of the mount list, not the mutable config array.
+  resolved.sandbox.extraMounts.push('/mutated:/mutated');
+  assert.equal(dockerCfg.defaults.sandbox.extraMounts.length, 2);
+
+  cfg.defaults.sandbox = { mode: 'docker', image: 'custom/reviewer:1' };
+  assert.deepEqual(validateConfig(cfg).defaults.sandbox, {
+    mode: 'docker',
+    image: 'custom/reviewer:1',
+    extraMounts: [],
+  });
+});
+
+test('sandbox validation rejects invalid modes, keys, images, networks, and unsafe mounts', () => {
+  const badCases = [
+    ['defaults.sandbox must be an object', (c) => { c.defaults.sandbox = 'docker'; }],
+    ['mode must be one of', (c) => { c.defaults.sandbox = { mode: 'podman' }; }],
+    ['Unknown key', (c) => { c.defaults.sandbox = { mode: 'docker', privileged: true }; }],
+    ['image must be a non-empty string', (c) => { c.defaults.sandbox = { mode: 'docker', image: '' }; }],
+    ['image must be a non-empty string', (c) => { c.defaults.sandbox = { mode: 'docker', image: 42 }; }],
+    ['network must be a non-empty string', (c) => { c.defaults.sandbox = { mode: 'docker', network: '' }; }],
+    ['network must contain only', (c) => { c.defaults.sandbox = { mode: 'docker', network: 'bad network' }; }],
+    ['extraMounts must be an array', (c) => { c.defaults.sandbox = { mode: 'docker', extraMounts: '/a:/b' }; }],
+    ['hostPath:containerPath[:ro|rw]', (c) => {
+      c.defaults.sandbox = { mode: 'docker', extraMounts: ['/only-host'] };
+    }],
+    ['host path must be absolute', (c) => {
+      c.defaults.sandbox = { mode: 'docker', extraMounts: ['relative:/cache:ro'] };
+    }],
+    ['container path must be absolute', (c) => {
+      c.defaults.sandbox = { mode: 'docker', extraMounts: ['/cache:relative:ro'] };
+    }],
+    ['mount mode must be ro or rw', (c) => {
+      c.defaults.sandbox = { mode: 'docker', extraMounts: ['/cache:/cache:rx'] };
+    }],
+    ['must not mount GitHub credentials', (c) => {
+      c.defaults.sandbox = { mode: 'docker', extraMounts: ['/home/bot/.git-credentials:/creds:ro'] };
+    }],
+    ['must not mount GitHub credentials', (c) => {
+      c.defaults.sandbox = { mode: 'docker', extraMounts: ['/home/bot/.config/gh:/gh:ro'] };
+    }],
+    ['must not mount GitHub credentials', (c) => {
+      c.defaults.sandbox = { mode: 'docker', extraMounts: ['/tmp/GH_TOKEN:/token:ro'] };
+    }],
+    // Mounts are validated even when the mode is host, so a stale config cannot hide a bad mount.
+    ['must not mount GitHub credentials', (c) => {
+      c.defaults.sandbox = { mode: 'host', extraMounts: ['/home/bot/.config/gh:/gh:ro'] };
+    }],
+  ];
+
+  for (const [expectedText, mutate] of badCases) {
+    const cfg = makeValidConfig();
+    mutate(cfg);
+    assert.throws(
+      () => validateConfig(cfg),
+      (err) => err instanceof Error && err.message.includes(expectedText),
+      `Expected error mentioning "${expectedText}"`
+    );
+  }
+});

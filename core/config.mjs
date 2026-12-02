@@ -14,6 +14,7 @@ const DEFAULT_KEYS = new Set([
   'reviewTimeoutSec',
   'onTooLarge',
   'commentOnTooLarge',
+  'sandbox',
 ]);
 const PROFILE_KEYS = new Set([
   'mainLane',
@@ -49,6 +50,10 @@ export function isValidRepoName(repoName) {
   return parts.length === 2 && REPO_SEGMENT_RE.test(parts[0]) && REPO_SEGMENT_RE.test(parts[1]);
 }
 const SECRET_OR_DANGEROUS_ENV_RE = /^(NODE_OPTIONS|LD_PRELOAD|LD_LIBRARY_PATH|PATH|GH_TOKEN|GITHUB_TOKEN|FACTORY_CONFIG)$|TOKEN|SECRET|PASSWORD|KEY|CREDENTIAL/i;
+
+const SANDBOX_KEYS = new Set(['mode', 'image', 'network', 'extraMounts']);
+const DEFAULT_DOCKER_IMAGE = 'debate-review-sandbox:latest';
+const FORBIDDEN_MOUNT_RE = /(?:^|[\\/])\.git-credentials(?:$|[\\/:])|(?:^|[\\/])\.config[\\/]gh(?:$|[\\/:])|GH_TOKEN|GITHUB_TOKEN/i;
 
 const DEFAULT_LIMITS = {
   maxChangedFiles: 150,
@@ -144,6 +149,67 @@ function validateIdentity(identity) {
     installationId: String(identity.installationId),
     privateKeyPath: identity.privateKeyPath,
   };
+}
+
+function validateSandbox(raw) {
+  if (raw === undefined) return { mode: 'host' };
+  if (!isPlainObject(raw)) throw new Error('defaults.sandbox must be an object');
+  assertKnownKeys(raw, SANDBOX_KEYS, 'defaults.sandbox');
+
+  const mode = raw.mode ?? 'host';
+  validateEnum(mode, ['host', 'docker'], 'defaults.sandbox.mode');
+
+  let extraMounts = [];
+  if (raw.extraMounts !== undefined) {
+    if (!Array.isArray(raw.extraMounts)) {
+      throw new Error('defaults.sandbox.extraMounts must be an array');
+    }
+    extraMounts = raw.extraMounts.map((mount, index) => validateMount(mount, `defaults.sandbox.extraMounts[${index}]`));
+  }
+
+  let network;
+  if (raw.network !== undefined) {
+    assertNonEmptyString(raw.network, 'defaults.sandbox.network');
+    if (!/^[A-Za-z0-9_.:-]+$/.test(raw.network)) {
+      throw new Error('defaults.sandbox.network must contain only letters, digits, dot, dash, underscore, or colon');
+    }
+    network = raw.network;
+  }
+
+  if (mode === 'host') return { mode: 'host' };
+
+  const image = raw.image === undefined ? DEFAULT_DOCKER_IMAGE : raw.image;
+  assertNonEmptyString(image, 'defaults.sandbox.image');
+
+  return {
+    mode: 'docker',
+    image,
+    ...(network ? { network } : {}),
+    extraMounts,
+  };
+}
+
+function validateMount(value, field) {
+  assertNonEmptyString(value, field);
+  if (FORBIDDEN_MOUNT_RE.test(value)) {
+    throw new Error(`${field} must not mount GitHub credentials (${value})`);
+  }
+
+  const parts = value.split(':');
+  if (parts.length < 2 || parts.length > 3) {
+    throw new Error(`${field} must be hostPath:containerPath[:ro|rw]`);
+  }
+  const [hostPath, containerPath, mountMode] = parts;
+  if (!path.isAbsolute(hostPath)) {
+    throw new Error(`${field} host path must be absolute`);
+  }
+  if (!path.isAbsolute(containerPath)) {
+    throw new Error(`${field} container path must be absolute`);
+  }
+  if (mountMode !== undefined && mountMode !== 'ro' && mountMode !== 'rw') {
+    throw new Error(`${field} mount mode must be ro or rw`);
+  }
+  return value;
 }
 
 function validateProfile(name, profile) {
@@ -252,6 +318,7 @@ export function validateConfig(raw, configPath = path.join(process.cwd(), 'confi
     ...Object.fromEntries(
       Object.entries(rawDefaults).filter(([, v]) => v !== undefined)
     ),
+    sandbox: validateSandbox(rawDefaults.sandbox),
   };
 
   if (defaults.reviewTimeoutSec < defaults.stageTimeoutSec) {
@@ -333,5 +400,11 @@ export function resolveRepo(config, repoName) {
     commentOnTooLarge: repo.commentOnTooLarge ?? profile.commentOnTooLarge ?? config.defaults.commentOnTooLarge,
     reviewScript,
     stateDir: config.defaults.stateDir,
+    sandbox: {
+      ...(config.defaults.sandbox ?? { mode: 'host' }),
+      ...((config.defaults.sandbox?.extraMounts)
+        ? { extraMounts: [...config.defaults.sandbox.extraMounts] }
+        : {}),
+    },
   };
 }
