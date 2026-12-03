@@ -38,7 +38,7 @@ All policy and config live **only** in `config/factory.config.json` on the host 
 
 5. **Optional Docker Isolation (`core/sandbox.mjs`, `Dockerfile`)**
    - `defaults.sandbox: { mode: "host" | "docker", image?, network?, extraMounts? }`; omitted keeps the existing host behavior (`{ mode: "host" }`).
-   - In `docker` mode the **host** creates a disposable PR-head worktree (host `git`/`gh` auth, base SHA available, agent config stripped) and mounts it read-only at `/work`.
+   - In `docker` mode the **host** creates a disposable PR-head clone (host `git`/`gh` auth, base SHA available, agent config stripped) and mounts it read-only at `/work`.
    - The container runs `review-pr.mjs --local --repo-dir /work --base <baseSha>` with no `gh` CLI, no GitHub token, `--read-only`, `--cap-drop=ALL`, `--security-opt=no-new-privileges`, and a writable tmpfs at `/tmp`; only the run's `out/` directory is writable.
    - `GH_TOKEN`, `GITHUB_TOKEN`, `FACTORY_CONFIG`, and GitHub credential env vars are removed before spawning Docker, so no GitHub token ever enters the container.
    - The host reads the sandboxed `run.json` and posts one `COMMENT` review via `gh api repos/<owner>/<repo>/pulls/<n>/reviews`; `--dry-run` prints the body and inline comments instead. Host deduplication checks `<!-- debate-review head=<sha>` before posting.
@@ -48,5 +48,4 @@ All policy and config live **only** in `config/factory.config.json` on the host 
    - Arrow-key & live-searchable menus for CLIs/models/repos, checkbox multi-select for repos, dial dropdowns, lane validation via `review-pr.mjs --check`, and deployment output (`generated/systemd/*`, `generated/debate-review.yml`).
 
 ## Remaining / Optional Next Improvements
-- Real VPS deployment check (`sudo systemctl enable --now debate-review-poller.timer` and/or registering a self-hosted GitHub Actions runner on CI-enabled repos).
 - Future phase: optional **`block+fix`** workflow (apply fixes on a branch after findings) — Docker isolation and comment-only/blocking statuses are already implemented.
