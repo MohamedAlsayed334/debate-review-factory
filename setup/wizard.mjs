@@ -13,9 +13,24 @@ import {
   buildWorkflowYaml,
   createStarterConfig,
   loadGlobalLanesDoc,
+  runAsync,
   upsertLaneViaDelegateSetup,
 } from './lib.mjs';
-import { formatDisplayPath, printBanner, printBox, promptInput, promptYesNo, selectMany, selectOne } from './ui.mjs';
+import {
+  formatDisplayPath,
+  printBanner,
+  printBox,
+  printError,
+  printHeader,
+  printInfo,
+  printSuccess,
+  printWarn,
+  promptInput,
+  promptYesNo,
+  selectMany,
+  selectOne,
+  withSpinner,
+} from './ui.mjs';
 
 const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9-]{0,40}$/;
 
@@ -64,56 +79,83 @@ function parseArgs(argv) {
 function runBootstrapIfNeeded(skipBootstrap, configPath) {
   if (skipBootstrap) return;
   const script = path.resolve('bootstrap', 'install.mjs');
-  const res = spawnSync(process.execPath, buildBootstrapArgs(script, configPath), { stdio: 'inherit' });
+  const res = spawnSync(process.execPath, [...buildBootstrapArgs(script, configPath), '--for-setup'], { stdio: 'inherit' });
   if (res.status !== 0) {
     throw new Error('Bootstrap check failed; fix the issue above and re-run setup.');
   }
 }
 
-function discoverReviewCapableClis() {
+async function discoverReviewCapableClis() {
   const discoverScript = findSkillFile('delegate-setup', path.join('scripts', 'discover.mjs'));
   if (!discoverScript) throw new Error('delegate-setup/scripts/discover.mjs not found (run `npm run bootstrap`)');
-  const res = spawnSync(process.execPath, [discoverScript], { encoding: 'utf8', timeout: 60_000 });
-  if (res.error) {
-    throw new Error(`Failed to run discover.mjs: ${res.error.message}`);
-  }
-  if (res.status !== 0 || !res.stdout) {
-    throw new Error(`Failed to run discover.mjs: ${res.stderr || `exit ${res.status}`}`);
-  }
-  let parsed;
-  try {
-    parsed = JSON.parse(res.stdout);
-  } catch (err) {
-    throw new Error(`discover.mjs returned invalid JSON: ${err.message}${res.stderr ? ` (${res.stderr.trim()})` : ''}`);
-  }
-  return (parsed.discovered || []).filter((item) => item.supports?.includes('readOnly'));
+  return withSpinner(
+    'Discovering installed read-only reviewer CLIs...',
+    async () => {
+      const res = await runAsync(process.execPath, [discoverScript], { encoding: 'utf8', timeout: 60_000 });
+      if (res.error) {
+        throw new Error(`Failed to run discover.mjs: ${res.error.message}`);
+      }
+      if (res.status !== 0 || !res.stdout) {
+        throw new Error(`Failed to run discover.mjs: ${res.stderr || `exit ${res.status}`}`);
+      }
+      let parsed;
+      try {
+        parsed = JSON.parse(res.stdout);
+      } catch (err) {
+        throw new Error(`discover.mjs returned invalid JSON: ${err.message}${res.stderr ? ` (${res.stderr.trim()})` : ''}`);
+      }
+      return (parsed.discovered || []).filter((item) => item.supports?.includes('readOnly'));
+    },
+    {
+      successText: (found) => `Discovered ${found.length} read-only reviewer CLI(s)${found.length ? `: ${found.map((c) => c.key).join(', ')}` : ''}`,
+      failText: 'Failed to discover reviewer CLIs',
+    }
+  );
 }
 
-function loadGlobalLanes() {
+async function loadGlobalLanes() {
   const configScript = findSkillFile('delegate-setup', path.join('scripts', 'config.mjs'));
   if (!configScript) throw new Error('delegate-setup/scripts/config.mjs not found (run `npm run bootstrap`)');
-  const doc = loadGlobalLanesDoc(configScript);
-  return { configScript, lanes: doc.lanes };
+  return withSpinner(
+    'Loading global delegate-skills lanes...',
+    async () => {
+      const doc = loadGlobalLanesDoc(configScript);
+      return { configScript, lanes: doc.lanes };
+    },
+    {
+      successText: ({ lanes }) => `Loaded ${Object.keys(lanes).length} global lane(s)`,
+      failText: 'Failed to load global lanes',
+    }
+  );
 }
 
-function loadModelsForCli(cli) {
+async function loadModelsForCli(cli) {
   const base = cli.models?.values || [];
   if (cli.key === 'opencode' && cli.models?.truncated && cli.path) {
-    console.log('Loading full OpenCode model list...');
-    const res = spawnSync(cli.path, ['models'], { encoding: 'utf8', timeout: 20_000 });
-    if (res.status === 0 && res.stdout) {
-      const full = res.stdout
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .filter((line) => /^[^/\s]+\/[^\s]+$/.test(line));
-      if (full.length > 0) return [...new Set(full)];
-    }
+    return withSpinner(
+      'Loading full OpenCode model list...',
+      async () => {
+        const res = await runAsync(cli.path, ['models'], { encoding: 'utf8', timeout: 20_000 });
+        if (res.status === 0 && res.stdout) {
+          const full = res.stdout
+            .split(/\r?\n/)
+            .map((line) => line.trim())
+            .filter((line) => /^[^/\s]+\/[^\s]+$/.test(line));
+          if (full.length > 0) return [...new Set(full)];
+        }
+        return base;
+      },
+      {
+        successText: (models) => `Loaded ${models.length} OpenCode model(s)`,
+        failText: 'Could not load full OpenCode model list; using cached subset',
+      }
+    );
   }
   return base;
 }
 
 async function pickModel(cli) {
-  const values = loadModelsForCli(cli);
+  const values = await loadModelsForCli(cli);
   if (values.length === 0) {
     return promptInput(
       `Model for ${cli.key}${cli.key === 'opencode' ? ' (provider/model, required)' : ' (optional, enter to skip)'}`,
@@ -249,22 +291,38 @@ async function selectOrCreateLane(roleLabel, { clis, configScript, lanes, exclud
   }
 }
 
-function getGhLogin() {
-  const res = spawnSync('gh', ['api', 'user', '--jq', '.login'], { encoding: 'utf8', timeout: 15_000 });
-  return res.status === 0 ? res.stdout.trim() : '';
+async function getGhLogin() {
+  return withSpinner(
+    'Checking GitHub CLI login...',
+    async () => {
+      const res = await runAsync('gh', ['api', 'user', '--jq', '.login'], { encoding: 'utf8', timeout: 15_000 });
+      return res.status === 0 ? res.stdout.trim() : '';
+    },
+    {
+      successText: (login) => (login ? `Authenticated with gh as @${login}` : 'gh CLI is not logged in (optional if using GitHub App)'),
+    }
+  );
 }
 
-function listGhRepos() {
-  const res = spawnSync('gh', ['repo', 'list', '--limit', '50', '--json', 'nameWithOwner'], {
-    encoding: 'utf8',
-    timeout: 15_000,
-  });
-  if (res.status !== 0 || !res.stdout) return [];
-  try {
-    return JSON.parse(res.stdout).map((r) => r.nameWithOwner).filter(Boolean);
-  } catch {
-    return [];
-  }
+async function listGhRepos() {
+  return withSpinner(
+    'Fetching GitHub repositories via gh...',
+    async () => {
+      const res = await runAsync('gh', ['repo', 'list', '--limit', '50', '--json', 'nameWithOwner'], {
+        encoding: 'utf8',
+        timeout: 15_000,
+      });
+      if (res.status !== 0 || !res.stdout) return [];
+      try {
+        return JSON.parse(res.stdout).map((r) => r.nameWithOwner).filter(Boolean);
+      } catch {
+        return [];
+      }
+    },
+    {
+      successText: (repos) => (repos.length > 0 ? `Found ${repos.length} GitHub repository(ies)` : 'No repositories returned by gh repo list'),
+    }
+  );
 }
 
 function expandHome(filePath) {
@@ -454,7 +512,7 @@ async function promptManualRepos(existingSet) {
 }
 
 async function configureRepos(config, defaultAuthor) {
-  const ghRepos = listGhRepos();
+  const ghRepos = await listGhRepos();
   const profileNames = Object.keys(config.profiles);
   const selectedRepos = [];
   const seen = new Set();
@@ -500,7 +558,8 @@ async function configureRepos(config, defaultAuthor) {
   }
 
   for (const repoName of selectedRepos) {
-    console.log(`\n--- Configuring ${repoName} ---`);
+    console.log('');
+    printInfo(`Configuring ${repoName}`);
     const existingRepo = config.repos[repoName] || {};
 
     const profile = profileNames.length === 1
@@ -514,7 +573,7 @@ async function configureRepos(config, defaultAuthor) {
     const trigger = await selectOne({
       title: `Trigger mode for ${repoName}`,
       options: [
-        { label: 'poll — systemd timer checks every 3 minutes (no workflow file needed)', value: 'poll' },
+        { label: 'poll — systemd timer checks on a schedule (default 3m, no workflow file needed)', value: 'poll' },
         { label: 'ci — GitHub Actions self-hosted runner triggers immediately', value: 'ci' },
         { label: 'both — instant CI + poller safety net with atomic dedupe', value: 'both' },
       ],
@@ -551,7 +610,7 @@ async function configureRepos(config, defaultAuthor) {
   }
 }
 
-function writeGeneratedDeploymentFiles(config, configPath, runnerLabel) {
+function writeGeneratedDeploymentFiles(config, configPath, { runnerLabel = 'self-hosted', pollIntervalMin = 3 } = {}) {
   const factoryDir = process.cwd();
   const generatedDir = path.join(factoryDir, 'generated');
   const triggers = Object.values(config.repos).map((r) => r.trigger);
@@ -564,7 +623,7 @@ function writeGeneratedDeploymentFiles(config, configPath, runnerLabel) {
 
   if (needsPoll) {
     const user = os.userInfo().username;
-    const units = buildSystemdUnits({ user, factoryDir, configPath });
+    const units = buildSystemdUnits({ user, factoryDir, configPath, pollIntervalMin });
     const systemdOut = path.join(generatedDir, 'systemd');
     fs.mkdirSync(systemdOut, { recursive: true });
     const serviceFile = path.join(systemdOut, 'debate-review-poller.service');
@@ -572,32 +631,46 @@ function writeGeneratedDeploymentFiles(config, configPath, runnerLabel) {
     fs.writeFileSync(serviceFile, units.service);
     fs.writeFileSync(timerFile, units.timer);
 
-    console.log('\n--- Next step (Polling / systemd) ---');
-    console.log(`Run these commands on your VPS (configured for user "${user}"):`);
-    console.log(`  sudo cp "${formatDisplayPath(serviceFile)}" /etc/systemd/system/`);
-    console.log(`  sudo cp "${formatDisplayPath(timerFile)}" /etc/systemd/system/`);
-    console.log('  sudo systemctl daemon-reload');
-    console.log('  sudo systemctl enable --now debate-review-poller.timer');
+    console.log('');
+    printBox({
+      title: `Next Steps · Polling (every ${pollIntervalMin}m, user "${user}")`,
+      rows: [
+        `sudo cp "${formatDisplayPath(serviceFile)}" /etc/systemd/system/`,
+        `sudo cp "${formatDisplayPath(timerFile)}" /etc/systemd/system/`,
+        'sudo systemctl daemon-reload',
+        'sudo systemctl enable --now debate-review-poller.timer',
+      ],
+    });
   }
 
   if (needsCi) {
     const workflowPath = path.join(generatedDir, 'debate-review.yml');
     fs.writeFileSync(workflowPath, buildWorkflowYaml({ factoryDir, configPath, runnerLabel }));
 
-    console.log('\n--- Next step (CI / self-hosted runner) ---');
-    console.log(`1. Copy "${formatDisplayPath(workflowPath)}" into .github/workflows/debate-review.yml in each CI-enabled repo.`);
-    console.log('2. Register a GitHub Actions self-hosted runner on this VPS as the same OS user so it can read skills and config.');
+    console.log('');
+    printBox({
+      title: 'Next Steps · CI (self-hosted runner)',
+      rows: [
+        `1. Copy ${formatDisplayPath(workflowPath)} to .github/workflows/debate-review.yml in each CI repo.`,
+        `2. Register a self-hosted runner on this host with label "${runnerLabel}" as the same OS user.`,
+      ],
+    });
   }
 }
 
-function printConfigSummaryCard(config, configPath) {
+function printConfigSummaryCard(config, configPath, { runnerLabel = 'self-hosted', pollIntervalMin = 3 } = {}) {
   const idStr = config.identity?.mode === 'github-app'
     ? `github-app (appId=${config.identity.appId}, install=${config.identity.installationId})`
     : 'gh CLI account';
+  const triggers = Object.values(config.repos).map((r) => r.trigger);
+  const needsPoll = triggers.some((t) => t === 'poll' || t === 'both');
+  const needsCi = triggers.some((t) => t === 'ci' || t === 'both');
   const rows = [
     `Config   : ${formatDisplayPath(configPath)}`,
     `Identity : ${idStr}`,
     `Defaults : dailyLimit=${config.defaults?.dailyLimit ?? 10}, debounce=${config.defaults?.debounceSec ?? 120}s, maxFiles=${config.defaults?.maxChangedFiles ?? 150}`,
+    ...(needsPoll ? [`Poll     : every ${pollIntervalMin} minute${pollIntervalMin === 1 ? '' : 's'} (systemd timer)`] : []),
+    ...(needsCi ? [`CI       : runner label "${runnerLabel}"`] : []),
     'Profiles :',
   ];
   for (const [name, p] of Object.entries(config.profiles)) {
@@ -617,14 +690,18 @@ function printConfigSummaryCard(config, configPath) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
+  printHeader(
+    'debate-review-factory · Setup Wizard',
+    'Two-model PR review service · lanes, profiles, repos & deployment files'
+  );
   runBootstrapIfNeeded(opts.skipBootstrap, opts.configPath);
 
-  const clis = discoverReviewCapableClis();
+  const clis = await discoverReviewCapableClis();
   if (clis.length === 0) {
     throw new Error('No read-only-capable reviewer CLIs discovered (install e.g. opencode, claude, agy, or codex).');
   }
 
-  let { configScript, lanes } = loadGlobalLanes();
+  let { configScript, lanes } = await loadGlobalLanes();
   const shortCfgPath = formatDisplayPath(opts.configPath);
 
   let config = createStarterConfig();
@@ -640,7 +717,7 @@ async function main() {
       }
       config = existingRaw;
     } else {
-      console.log(`Starting fresh configuration (will overwrite ${shortCfgPath} only if you confirm at the end).`);
+      printWarn(`Starting fresh configuration (will overwrite ${shortCfgPath} only if you confirm at the end).`);
     }
   }
 
@@ -660,8 +737,21 @@ async function main() {
   } while (await promptYesNo('Add or edit another profile?', false));
 
   printBanner(3, 4, 'Repositories & Triggers (poll / ci / both)');
-  const defaultAuthor = getGhLogin();
+  const defaultAuthor = await getGhLogin();
   await configureRepos(config, defaultAuthor);
+
+  const needsPoll = Object.values(config.repos).some((r) => r.trigger === 'poll' || r.trigger === 'both');
+  let pollIntervalMin = 3;
+  if (needsPoll) {
+    pollIntervalMin = Number(await promptInput(
+      'Polling interval in minutes for systemd timer',
+      '3',
+      (v) => {
+        const n = Number(v);
+        return Number.isInteger(n) && n >= 1 && n <= 1440 ? null : 'must be an integer between 1 and 1440';
+      }
+    ));
+  }
 
   const needsCi = Object.values(config.repos).some((r) => r.trigger === 'ci' || r.trigger === 'both');
   let runnerLabel = 'self-hosted';
@@ -674,33 +764,39 @@ async function main() {
 
   printBanner(4, 4, 'Review & Save');
   const validated = validateConfig(config, opts.configPath);
-  printConfigSummaryCard(config, opts.configPath);
+  printConfigSummaryCard(config, opts.configPath, { runnerLabel, pollIntervalMin });
 
   if (await promptYesNo('View raw JSON before saving?', false)) {
     console.log(JSON.stringify(config, null, 2));
   }
 
   if (!(await promptYesNo(`Write configuration to ${shortCfgPath}?`, true))) {
-    console.log('Aborted without writing.');
+    printWarn('Aborted without writing.');
     return;
   }
 
   fs.mkdirSync(path.dirname(opts.configPath), { recursive: true });
   fs.writeFileSync(opts.configPath, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
   const repoCount = Object.keys(validated.repos).length;
-  console.log(`✓ Saved ${shortCfgPath} (${repoCount} repo(s) configured)`);
+  printSuccess(`Saved ${shortCfgPath} (${repoCount} repo(s) configured)`);
 
-  writeGeneratedDeploymentFiles(validated, opts.configPath, runnerLabel);
+  writeGeneratedDeploymentFiles(validated, opts.configPath, { runnerLabel, pollIntervalMin });
   if (repoCount === 0) {
-    console.log('\n! No repositories configured yet — re-run `npm run setup` and press Space to check at least one repo.');
+    console.log('');
+    printWarn('No repositories configured yet — re-run `npm run setup` and press Space to check at least one repo.');
   } else {
-    console.log('\nNext commands:');
-    console.log('  npm run poll -- --dry-run   # preview reviews in terminal (posts nothing)');
-    console.log('  npm run poll                # post reviews & statuses on GitHub');
+    console.log('');
+    printBox({
+      title: 'Quick Test Commands',
+      rows: [
+        'npm run poll -- --dry-run   # preview reviews in terminal (posts nothing)',
+        'npm run poll                # post reviews & statuses on GitHub',
+      ],
+    });
   }
 }
 
 main().catch((err) => {
-  console.error(`setup failed: ${err.message}`);
+  printError(`setup failed: ${err.message}`);
   process.exit(1);
 });

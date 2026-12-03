@@ -4,8 +4,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { loadConfig } from '../core/config.mjs';
 import { findSkillFile, resolveReviewScript } from '../core/skills.mjs';
+import { runAsync } from '../setup/lib.mjs';
+import { withSpinner } from '../setup/ui.mjs';
 
 const PROBE_TIMEOUT_MS = 15_000;
+const DISCOVER_TIMEOUT_MS = 60_000;
 
 const HELP = `bootstrap — install required skills and verify tools/config on this machine
 
@@ -23,6 +26,7 @@ function parseArgs(argv) {
   const opts = {
     forceUpdate: false,
     checkOnly: false,
+    forSetup: false,
     configPath: process.env.FACTORY_CONFIG || path.resolve('config', 'factory.config.json'),
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -34,6 +38,8 @@ function parseArgs(argv) {
       opts.forceUpdate = true;
     } else if (arg === '--check-only') {
       opts.checkOnly = true;
+    } else if (arg === '--for-setup') {
+      opts.forSetup = true;
     } else if (arg === '--config') {
       if (i + 1 >= argv.length) {
         console.error('missing value for --config');
@@ -127,21 +133,27 @@ function loadConfiguredLanes() {
   }
 }
 
-function summarizeCliAndLanes(discoverScript, lanes) {
-  const disc = spawnSync(process.execPath, [discoverScript], { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
-  if (disc.status === 0 && disc.stdout) {
-    try {
-      const report = JSON.parse(disc.stdout);
-      const found = report.discovered || [];
-      console.log(`\nDiscovered reviewer CLIs (${found.length}):`);
-      for (const item of found) {
-        const auth = item.authenticated === true ? 'authenticated' : item.authenticated === false ? 'not logged in' : 'auth unknown';
-        const modelCount = item.models?.values?.length ?? 0;
-        console.log(`  - ${item.key} (${item.version || 'installed'}) [${auth}, ${modelCount} models]`);
+async function summarizeCliAndLanes(discoverScript, lanes) {
+  const found = await withSpinner(
+    'Discovering reviewer CLIs...',
+    async () => {
+      const disc = await runAsync(process.execPath, [discoverScript], { encoding: 'utf8', timeout: DISCOVER_TIMEOUT_MS });
+      if (disc.status !== 0 || !disc.stdout) return [];
+      try {
+        const report = JSON.parse(disc.stdout);
+        return report.discovered || [];
+      } catch {
+        return [];
       }
-    } catch {
-      // ignore non-JSON output
+    },
+    {
+      successText: (items) => `Discovered reviewer CLIs (${items.length})`,
     }
+  );
+  for (const item of found) {
+    const auth = item.authenticated === true ? 'authenticated' : item.authenticated === false ? 'not logged in' : 'auth unknown';
+    const modelCount = item.models?.values?.length ?? 0;
+    console.log(`  - ${item.key} (${item.version || 'installed'}) [${auth}, ${modelCount} models]`);
   }
 
   const entries = Object.entries(lanes);
@@ -154,12 +166,17 @@ function summarizeCliAndLanes(discoverScript, lanes) {
     }
   }
 
-  const ghAuth = spawnSync('gh', ['auth', 'status'], { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
-  if (ghAuth.status === 0) {
-    console.log('\n✓ gh CLI is authenticated');
-  } else {
-    console.log('\n! gh CLI is not logged in yet (run `gh auth login`)');
-  }
+  const ghOk = await withSpinner(
+    'Checking gh CLI authentication...',
+    async () => {
+      const ghAuth = await runAsync('gh', ['auth', 'status'], { encoding: 'utf8', timeout: PROBE_TIMEOUT_MS });
+      return ghAuth.status === 0;
+    },
+    {
+      successText: (ok) => (ok ? 'gh CLI is authenticated' : 'gh CLI is not logged in yet (run `gh auth login`)'),
+    }
+  );
+  void ghOk;
 }
 
 function validateFactoryConfigAndLanes(configPath, loadedConfig, lanes) {
@@ -178,7 +195,7 @@ function validateFactoryConfigAndLanes(configPath, loadedConfig, lanes) {
   console.log(`✓ Config valid and all profile lanes exist (${configPath})`);
 }
 
-try {
+async function main() {
   const opts = parseArgs(process.argv.slice(2));
   let loadedConfig = null;
   if (fs.existsSync(opts.configPath)) {
@@ -193,10 +210,18 @@ try {
     checkOnly: opts.checkOnly,
     configuredReviewScript: loadedConfig?.defaults?.reviewScript ?? null,
   });
-  const lanes = loadConfiguredLanes();
-  summarizeCliAndLanes(discoverScript, lanes);
-  validateFactoryConfigAndLanes(opts.configPath, loadedConfig, lanes);
-} catch (err) {
+
+  if (!opts.forSetup) {
+    const lanes = loadConfiguredLanes();
+    await summarizeCliAndLanes(discoverScript, lanes);
+    validateFactoryConfigAndLanes(opts.configPath, loadedConfig, lanes);
+  } else if (loadedConfig) {
+    const lanes = loadConfiguredLanes();
+    validateFactoryConfigAndLanes(opts.configPath, loadedConfig, lanes);
+  }
+}
+
+main().catch((err) => {
   console.error(`bootstrap failed: ${err.message}`);
   process.exit(1);
-}
+});

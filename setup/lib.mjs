@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -137,8 +137,62 @@ jobs:
 `;
 }
 
+/** Run a command asynchronously without blocking the event loop (so TUI spinners stay smooth). */
+export function runAsync(cmd, args = [], { encoding = 'utf8', timeout = 60_000, env = process.env } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, { env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+
+    const timer = timeout > 0
+      ? setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGTERM');
+      }, timeout)
+      : null;
+
+    child.stdout?.setEncoding(encoding);
+    child.stderr?.setEncoding(encoding);
+    child.stdout?.on('data', (chunk) => { stdout += chunk; });
+    child.stderr?.on('data', (chunk) => { stderr += chunk; });
+
+    child.on('error', (error) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({ status: null, stdout, stderr, error });
+    });
+
+    child.on('close', (status) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve({
+        status,
+        stdout,
+        stderr,
+        error: timedOut ? new Error(`Command timed out after ${timeout}ms`) : undefined,
+      });
+    });
+  });
+}
+
 /** Render systemd service and timer unit contents for the current machine. */
-export function buildSystemdUnits({ user, factoryDir, configPath, nodePath = process.execPath, pathEnv = process.env.PATH || '/usr/local/bin:/usr/bin:/bin', homeDir = os.homedir() }) {
+export function buildSystemdUnits({
+  user,
+  factoryDir,
+  configPath,
+  nodePath = process.execPath,
+  pathEnv = process.env.PATH || '/usr/local/bin:/usr/bin:/bin',
+  homeDir = os.homedir(),
+  pollIntervalMin = 3,
+}) {
+  const interval = Number.isInteger(pollIntervalMin) && pollIntervalMin >= 1 && pollIntervalMin <= 1440
+    ? pollIntervalMin
+    : 3;
+  const unitWord = interval === 1 ? 'minute' : 'minutes';
   const pollScript = path.join(factoryDir, 'poller', 'poll.mjs');
   const service = `[Unit]
 Description=debate-review-factory PR poller
@@ -166,11 +220,11 @@ WantedBy=multi-user.target
 `;
 
   const timer = `[Unit]
-Description=Run debate-review-factory PR poller every 3 minutes
+Description=Run debate-review-factory PR poller every ${interval} ${unitWord}
 
 [Timer]
 OnBootSec=1min
-OnUnitInactiveSec=3min
+OnUnitInactiveSec=${interval}min
 Unit=debate-review-poller.service
 
 [Install]

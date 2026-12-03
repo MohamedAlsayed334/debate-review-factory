@@ -11,9 +11,11 @@ const DIM = '\x1b[2m';
 const CYAN = '\x1b[36m';
 const GREEN = '\x1b[32m';
 const YELLOW = '\x1b[33m';
+const RED = '\x1b[31m';
 const BLUE = '\x1b[34m';
 const RESET = '\x1b[0m';
 const ANSI_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 
 function isInteractiveTty() {
   return Boolean(process.stdin.isTTY && process.stdout.isTTY);
@@ -85,6 +87,77 @@ export function printBox({ title = '', rows = [] }) {
     console.log(`${BLUE}│${RESET}${fitted}${pad}${BLUE}│${RESET}`);
   }
   console.log(fitLine(`${BLUE}╰${'─'.repeat(innerWidth)}╯${RESET}`));
+}
+
+/** Render a welcome header card for the interactive wizard. */
+export function printHeader(title, subtitle = '') {
+  const rows = subtitle ? [`${BOLD}${CYAN}${title}${RESET}`, `${DIM}${subtitle}${RESET}`] : [`${BOLD}${CYAN}${title}${RESET}`];
+  printBox({ rows });
+}
+
+export function printSuccess(text) {
+  console.log(`${GREEN}✓${RESET} ${text}`);
+}
+
+export function printWarn(text) {
+  console.log(`${YELLOW}!${RESET} ${text}`);
+}
+
+export function printError(text) {
+  console.error(`${RED}✗${RESET} ${text}`);
+}
+
+export function printInfo(text) {
+  console.log(`${CYAN}→${RESET} ${text}`);
+}
+
+/**
+ * Run an async task while displaying a braille loading spinner in interactive TTYs.
+ * Falls back to single-line status messages when stdout is not a TTY.
+ */
+export async function withSpinner(message, fn, { successText = null, failText = null } = {}) {
+  const stdout = process.stdout;
+  if (!stdout.isTTY) {
+    console.log(`→ ${message}...`);
+    try {
+      const result = await fn();
+      const doneMsg = typeof successText === 'function' ? successText(result) : (successText || message);
+      if (doneMsg) console.log(`✓ ${doneMsg}`);
+      return result;
+    } catch (err) {
+      const errMsg = failText || `${message} failed`;
+      console.log(`✗ ${errMsg}`);
+      throw err;
+    }
+  }
+
+  let frameIdx = 0;
+  const cols = stdout.columns || 80;
+  stdout.write(HIDE_CURSOR);
+  const renderFrame = () => {
+    const frame = SPINNER_FRAMES[frameIdx % SPINNER_FRAMES.length];
+    frameIdx += 1;
+    const line = fitLine(`${CYAN}${frame}${RESET} ${message}`, cols);
+    stdout.write(`\r${ESC}2K${line}`);
+  };
+
+  renderFrame();
+  const timer = setInterval(renderFrame, 80);
+
+  try {
+    const result = await fn();
+    clearInterval(timer);
+    stdout.write(`\r${ESC}2K${SHOW_CURSOR}`);
+    const doneMsg = typeof successText === 'function' ? successText(result) : (successText || message);
+    if (doneMsg) console.log(fitLine(`${GREEN}✓${RESET} ${doneMsg}`, cols));
+    return result;
+  } catch (err) {
+    clearInterval(timer);
+    stdout.write(`\r${ESC}2K${SHOW_CURSOR}`);
+    const errMsg = failText || `${message} failed`;
+    console.log(fitLine(`${RED}✗${RESET} ${errMsg}`, cols));
+    throw err;
+  }
 }
 
 /** Render a clean section banner for multi-step setup progress. */
@@ -475,9 +548,19 @@ export async function promptInput(promptText, defaultVal = '', validateFn = null
       const suffix = defaultVal ? ` ${DIM}[${defaultVal}]${RESET}` : '';
       const raw = (await rl.question(`${CYAN}?${RESET} ${BOLD}${cleanPrompt}${RESET}${suffix}: `)).trim();
       const val = raw || defaultVal;
-      if (!validateFn) return val;
+      if (!validateFn) {
+        if (process.stdout.isTTY) {
+          console.log(`${GREEN}✓${RESET} ${BOLD}${cleanPrompt}:${RESET} ${CYAN}${val || '(none)'}${RESET}`);
+        }
+        return val;
+      }
       const err = validateFn(val);
-      if (!err) return val;
+      if (!err) {
+        if (process.stdout.isTTY) {
+          console.log(`${GREEN}✓${RESET} ${BOLD}${cleanPrompt}:${RESET} ${CYAN}${val || '(none)'}${RESET}`);
+        }
+        return val;
+      }
       console.log(`  ${YELLOW}! Invalid input: ${err}${RESET}`);
     }
   } finally {
@@ -492,9 +575,21 @@ export async function promptYesNo(promptText, defaultYes = false) {
   const rl = readlinePromises.createInterface({ input: process.stdin, output: process.stdout });
   try {
     const hint = defaultYes ? 'Y/n' : 'y/N';
-    const raw = (await rl.question(`${CYAN}?${RESET} ${BOLD}${cleanPrompt}${RESET} ${DIM}[${hint}]${RESET}: `)).trim().toLowerCase();
-    if (!raw) return defaultYes;
-    return raw === 'y' || raw === 'yes';
+    while (true) {
+      const raw = (await rl.question(`${CYAN}?${RESET} ${BOLD}${cleanPrompt}${RESET} ${DIM}[${hint}]${RESET}: `)).trim().toLowerCase();
+      let answer;
+      if (!raw) answer = defaultYes;
+      else if (raw === 'y' || raw === 'yes') answer = true;
+      else if (raw === 'n' || raw === 'no') answer = false;
+      else {
+        console.log(`  ${YELLOW}! Please answer y or n.${RESET}`);
+        continue;
+      }
+      if (process.stdout.isTTY) {
+        console.log(`${GREEN}✓${RESET} ${BOLD}${cleanPrompt}:${RESET} ${CYAN}${answer ? 'Yes' : 'No'}${RESET}`);
+      }
+      return answer;
+    }
   } finally {
     rl.close();
   }

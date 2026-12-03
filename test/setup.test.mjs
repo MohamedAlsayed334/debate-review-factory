@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { findSkillFile } from '../core/skills.mjs';
-import { buildBootstrapArgs, buildLaneEntry, buildSystemdUnits, buildWorkflowYaml, loadGlobalLanesDoc, upsertLaneViaDelegateSetup } from '../setup/lib.mjs';
-import { computeWindow, filterOptions, fitLine, formatDisplayPath, selectMany, visibleLength } from '../setup/ui.mjs';
+import { buildBootstrapArgs, buildLaneEntry, buildSystemdUnits, buildWorkflowYaml, loadGlobalLanesDoc, runAsync, upsertLaneViaDelegateSetup } from '../setup/lib.mjs';
+import { computeWindow, filterOptions, fitLine, formatDisplayPath, selectMany, visibleLength, withSpinner } from '../setup/ui.mjs';
 
 test('setup helpers build lane entries, quoted workflow yaml without inline expressions, and quoted systemd units', () => {
   assert.deepEqual(
@@ -202,4 +202,36 @@ test('selectMany non-TTY fallback dedupes and supports minSelected=0', async () 
   });
   assert.equal(rDup.status, 0);
   assert.ok(rDup.stdout.trim().endsWith('OUT=["a","b"]'));
+});
+
+test('buildSystemdUnits supports custom pollIntervalMin and runAsync/withSpinner work cleanly', async () => {
+  const units5 = buildSystemdUnits({
+    user: 'bot',
+    factoryDir: '/opt/factory',
+    configPath: '/opt/factory/config/factory.config.json',
+    pollIntervalMin: 5,
+  });
+  assert.match(units5.timer, /every 5 minutes/);
+  assert.match(units5.timer, /OnUnitInactiveSec=5min/);
+
+  const units1 = buildSystemdUnits({
+    user: 'bot',
+    factoryDir: '/opt/factory',
+    configPath: '/opt/factory/config/factory.config.json',
+    pollIntervalMin: 1,
+  });
+  assert.match(units1.timer, /every 1 minute\b/);
+  assert.match(units1.timer, /OnUnitInactiveSec=1min/);
+
+  const res = await runAsync(process.execPath, ['-e', 'process.stdout.write("hello")']);
+  assert.equal(res.status, 0);
+  assert.equal(res.stdout, 'hello');
+
+  const val = await withSpinner('Testing spinner', async () => 42);
+  assert.equal(val, 42);
+
+  await assert.rejects(
+    () => withSpinner('Failing spinner', async () => { throw new Error('boom'); }),
+    /boom/
+  );
 });
