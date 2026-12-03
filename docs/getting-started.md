@@ -72,7 +72,7 @@ What setup writes:
 | `generated/systemd/debate-review-poller.service` | systemd oneshot poller unit (poll/both only). |
 | `generated/systemd/debate-review-poller.timer` | 3-minute poller timer (poll/both only). |
 | `generated/debate-review.yml` | Ready-to-copy CI workflow (ci/both only). |
-| `state/` | Claims, result JSON, and daily counters. Directories request mode `0700`; gitignored. Default is `<project>/state`. |
+| `state/` | Claims, result JSON, skill `.run/` artifacts, and state used to compute `dailyLimit`. Directories request mode `0700`; gitignored. Default is `<project>/state`. |
 
 All of these paths are relative to the directory where you run setup, except the global lanes file. Do
 not move the factory after generating systemd/CI files without regenerating them: the generated files

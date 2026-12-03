@@ -141,6 +141,26 @@ Status and too-large comment posting use outbox flags in the result JSON (`statu
 `commentPosted`). If a status or comment call fails transiently, a later run reconciles it without
 re-running the review.
 
+### State directory layout and cleanup
+
+Each PR's directory under `stateDir` contains:
+
+```text
+<stateDir>/<owner>/<repo>/<pr>/
+├── <sha>.claim          # Active lock (PID, token, source); removed when the run finishes
+├── <sha>.result.json    # Permanent record (done/skipped/failed/superseded, timestamps, outbox)
+└── <sha>.run/           # Working artifacts written by the debate-review skill
+    ├── run.json         # Consolidated stages, timings, final body, and inline comments
+    ├── main/            # Main reviewer brief, events.jsonl, result.json, final.txt
+    ├── debate/          # Debate reviewer brief, events.jsonl, result.json, final.txt
+    └── final/           # Rebuttal/consensus pass (created only when findings exist)
+```
+
+If neither reviewer reports any findings, `debate-review` skips the final consensus call and builds `run.json` directly, so `final/` is absent on clean PRs.
+
+- **Safe to delete**: `<sha>.run/` after a run finishes (debug artifacts only), or `<pr>/` for closed PRs (note: deleting `<sha>.result.json` removes dedup history and today's `dailyLimit` count for that head).
+- **Do not delete**: `<sha>.claim` while a review is running (removing a live claim allows duplicate concurrent reviews).
+
 ## Merge gate
 
 In the repository's branch ruleset (or branch protection rule) for `main`, add a required status check

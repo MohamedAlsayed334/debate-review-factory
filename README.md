@@ -25,13 +25,19 @@ work: eligibility, atomic claims/dedup, debounce, daily limits, statuses, and de
 
 ## How a review flows
 
-```
-GitHub PR ──▶ trigger (poll timer or CI runner)
-              └─▶ eligibility: draft · fork · authors allowlist · maxChangedFiles
-                   └─▶ atomic claim <sha>.claim  (exactly one winner)
-                        └─▶ debounce + 30s watchdog  (head change ⇒ superseded)
-                             └─▶ delegate-skills lanes ──▶ debate-review
-                                  └─▶ one COMMENT review + `debate-review` status/check
+```mermaid
+flowchart LR
+  PR["GitHub PR<br/>(open / push / ready)"] --> T{"Trigger mode"}
+  T -->|"poll (systemd timer)"| P["poller/poll.mjs<br/>scans open PRs"]
+  T -->|"ci (PR event → runner)"| C["ci/ci-run.mjs<br/>reviews this PR"]
+  P --> E["Eligibility check<br/>draft · fork · authors · maxChangedFiles"]
+  C --> E
+  E -->|"skip / too large"| S0["Post split advice (if too large)<br/>+ status/check"]
+  E -->|"eligible"| CL["Atomic lock<br/>&lt;sha&gt;.claim"]
+  CL -->|"already claimed/done"| S1["Exit cleanly (no duplicate)"]
+  CL -->|"acquired"| DB["Debounce + 30s watchdog<br/>(head change ⇒ superseded)"]
+  DB --> DR["debate-review skill<br/>main → debate → final (if findings)"]
+  DR --> OUT["Post 1 COMMENT review<br/>+ debate-review status/check<br/>+ save &lt;sha&gt;.result.json"]
 ```
 
 ## Capabilities
@@ -113,7 +119,7 @@ cp generated/debate-review.yml /path/to/repo/.github/workflows/debate-review.yml
 
 | Mode | Use |
 | --- | --- |
-| `poll` | Install `generated/systemd/debate-review-poller.{service,timer}`; the timer polls every 3 minutes. |
+| `poll` | Install `generated/systemd/debate-review-poller.{service,timer}`; the timer polls on your configured interval (default 3 minutes). |
 | `ci` | Copy `generated/debate-review.yml` to `.github/workflows/` in each CI-enabled repo and register a per-repo self-hosted runner on the VPS. |
 | `both` | Instant CI plus poller safety net; atomic `linkSync` claim locks ensure only one review per PR head. |
 

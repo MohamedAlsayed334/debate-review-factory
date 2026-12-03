@@ -145,7 +145,7 @@ invalid file makes `poll`/`ci` exit `2`.
 | Key | Type / allowed | Default | Notes |
 | --- | --- | --- | --- |
 | `reviewScript` | absolute path | auto-discovered | If set, used as the `review-pr.mjs` path. Otherwise the factory uses `REVIEW_PR_SCRIPT` if set, then searches `DELEGATE_SKILLS_DIR`, `~/.agents/skills`, `~/.claude/skills`, and `~/.codex/skills`. |
-| `stateDir` | absolute path | `<project>/state` | Claims, result JSON, and daily counters. Computed from the config location: a config in a `config/` directory resolves to its parent's `state/`; otherwise `state/` beside the config. Must be writable by the service user. |
+| `stateDir` | absolute path | `<project>/state` | Claims, result JSON, skill `.run/` artifacts, and state used to compute `dailyLimit`. Computed from the config location: a config in a `config/` directory resolves to its parent's `state/`; otherwise `state/` beside the config. Must be writable by the service user. |
 | `maxChangedFiles` | integer `1`–`5000` | `150` | A PR is too large when `changedFiles > maxChangedFiles`. |
 | `dailyLimit` | integer `1`–`1000` | `10` | Distinct PR heads reviewed or attempted per repo per UTC day (active, done, and failed count; skipped and superseded do not). Repeated failures on the same head count once. Enforced only on real runs, not dry-runs. |
 | `debounceSec` | integer `0`–`3600` | `120` | Wait after eligibility, then re-check the head to let rapid pushes settle. The factory re-checks up to five times. `0` disables. Dry-runs do not debounce. |
