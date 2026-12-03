@@ -177,9 +177,10 @@ test('setup UI windowing and live filtering handle large model lists cleanly', (
 test('selectMany non-TTY fallback dedupes and supports minSelected=0', async () => {
   // Verify non-TTY fallback behavior in subprocess so stdin is cleanly piped
   const { spawnSync } = await import('node:child_process');
+  const uiUrl = new URL('../setup/ui.mjs', import.meta.url).href;
   const script = `
     import assert from 'node:assert/strict';
-    import { selectMany } from './setup/ui.mjs';
+    import { selectMany } from ${JSON.stringify(uiUrl)};
     const picked = await selectMany({
       title: 'Pick repos',
       options: [{ label: 'a', value: 'a' }, { label: 'b', value: 'b' }],

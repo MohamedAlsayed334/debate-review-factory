@@ -3,14 +3,14 @@ import test from 'node:test';
 import { checkEligible } from '../core/eligibility.mjs';
 
 const repoCfg = {
-  authors: ['MohamedAlsayed334', 'vps-bot'],
+  authors: ['Alice', 'vps-bot'],
   limits: { maxChangedFiles: 150 },
 };
 
 const basePr = {
   isDraft: false,
   isCrossRepository: false,
-  author: { login: 'mohamedalsayed334' },
+  author: { login: 'alice' },
   changedFiles: 12,
 };
 
