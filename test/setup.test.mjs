@@ -44,6 +44,7 @@ test('setup helpers build lane entries, quoted workflow yaml without inline expr
     configPath: '/opt/my factory/config/factory.config.json',
     nodePath: '/usr/local/bin/node',
     pathEnv: '/usr/local/bin:/usr/bin',
+    homeDir: '/home/bot',
   });
   assert.match(units.service, /User=bot/);
   assert.match(units.service, /EnvironmentFile=\/home\/bot\/\.config\/debate-review-factory\.env/);

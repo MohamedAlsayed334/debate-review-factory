@@ -136,7 +136,7 @@ jobs:
 }
 
 /** Render systemd service and timer unit contents for the current machine. */
-export function buildSystemdUnits({ user, factoryDir, configPath, nodePath = process.execPath, pathEnv = process.env.PATH || '/usr/local/bin:/usr/bin:/bin' }) {
+export function buildSystemdUnits({ user, factoryDir, configPath, nodePath = process.execPath, pathEnv = process.env.PATH || '/usr/local/bin:/usr/bin:/bin', homeDir = os.homedir() }) {
   const pollScript = path.join(factoryDir, 'poller', 'poll.mjs');
   const service = `[Unit]
 Description=debate-review-factory PR poller
@@ -150,11 +150,12 @@ WorkingDirectory=${factoryDir}
 Environment=PATH=${pathEnv}
 Environment=FACTORY_CONFIG=${configPath}
 # Optional: uncomment to load AI CLI provider keys from a private env file (chmod 600)
-# EnvironmentFile=/home/${user}/.config/debate-review-factory.env
+# EnvironmentFile=${homeDir}/.config/debate-review-factory.env
 ExecStart=${shellQuote(nodePath)} ${shellQuote(pollScript)}
 TimeoutStopSec=30
 NoNewPrivileges=true
-PrivateTmp=true
+# Docker sandbox mode needs the host-visible /tmp clone path (prepareHostWorktree uses os.tmpdir()); PrivateTmp hides it from dockerd.
+PrivateTmp=false
 StandardOutput=journal
 StandardError=journal
 

@@ -13,7 +13,8 @@ Environment=FACTORY_CONFIG=/home/YOUR_USER/debate-review-factory/config/factory.
 ExecStart=/usr/local/bin/node /home/YOUR_USER/debate-review-factory/poller/poll.mjs
 TimeoutStopSec=30
 NoNewPrivileges=true
-PrivateTmp=true
+# Docker sandbox mode needs the host-visible /tmp clone path (prepareHostWorktree uses os.tmpdir()); PrivateTmp hides it from dockerd.
+PrivateTmp=false
 StandardOutput=journal
 StandardError=journal
 
