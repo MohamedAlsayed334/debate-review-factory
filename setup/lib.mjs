@@ -112,6 +112,8 @@ export function buildWorkflowYaml({ factoryDir, configPath, nodePath = process.e
   const ciScript = path.join(factoryDir, 'ci', 'ci-run.mjs');
   return `name: debate-review
 
+permissions: {}
+
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]

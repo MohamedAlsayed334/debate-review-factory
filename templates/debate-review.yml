@@ -1,5 +1,9 @@
 name: debate-review
 
+# Before use: replace the /path/to/... placeholders and /usr/local/bin/node below,
+# and run this workflow only on a dedicated/trusted self-hosted runner.
+permissions: {}
+
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
