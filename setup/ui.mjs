@@ -72,21 +72,50 @@ export function formatDisplayPath(filePath, cwd = process.cwd(), home = os.homed
   return filePath;
 }
 
-/** Render a clean boxed summary card fitted to the terminal width. */
+function wrapLine(text, maxWidth) {
+  const str = String(text);
+  if (visibleLength(str) <= maxWidth) return [str];
+  // Wrap plain or ANSI-prefixed text at word boundaries when possible, falling back to hard wrap.
+  const stripped = str.replace(ANSI_RE, '');
+  const prefixMatch = str.match(/^(?:\x1b\[[0-9;?]*[A-Za-z])+/);
+  const suffixMatch = str.match(/(?:\x1b\[0m)+$/);
+  const prefix = prefixMatch ? prefixMatch[0] : '';
+  const suffix = suffixMatch && prefix ? suffixMatch[0] : '';
+  const lines = [];
+  let remaining = stripped;
+  while (remaining.length > maxWidth) {
+    let breakAt = remaining.lastIndexOf(' ', maxWidth);
+    if (breakAt <= Math.floor(maxWidth * 0.4)) breakAt = maxWidth;
+    lines.push(`${prefix}${remaining.slice(0, breakAt).trimEnd()}${suffix}`);
+    remaining = remaining.slice(breakAt).trimStart();
+  }
+  if (remaining.length > 0 || lines.length === 0) {
+    lines.push(`${prefix}${remaining}${suffix}`);
+  }
+  return lines;
+}
+
+/** Render a clean boxed summary card fitted to the terminal width (wrapping long rows instead of truncating). */
 export function printBox({ title = '', rows = [] }) {
-  const cols = Math.max(36, Math.min(76, (process.stdout.columns || 80) - 2));
-  const innerWidth = cols - 2;
+  const maxCols = Math.max(40, Math.min(110, (process.stdout.columns || 80) - 2));
+  const desiredInner = Math.max(
+    title ? visibleLength(title) + 4 : 36,
+    ...rows.map((r) => visibleLength(r) + 2)
+  );
+  const innerWidth = Math.min(maxCols - 2, Math.max(36, desiredInner));
   const headerText = title ? `─ ${title} ` : '';
   const topBar = headerText.length < innerWidth
     ? `${headerText}${'─'.repeat(innerWidth - headerText.length)}`
     : '─'.repeat(innerWidth);
-  console.log(fitLine(`${BLUE}╭${topBar}╮${RESET}`));
+  console.log(`${BLUE}╭${topBar}╮${RESET}`);
   for (const row of rows) {
-    const fitted = fitLine(` ${row}`, innerWidth + 1);
-    const pad = ' '.repeat(Math.max(1, innerWidth - visibleLength(fitted)));
-    console.log(`${BLUE}│${RESET}${fitted}${pad}${BLUE}│${RESET}`);
+    const wrapped = wrapLine(row, innerWidth - 2);
+    for (const part of wrapped) {
+      const pad = ' '.repeat(Math.max(1, innerWidth - 1 - visibleLength(part)));
+      console.log(`${BLUE}│${RESET} ${part}${pad}${BLUE}│${RESET}`);
+    }
   }
-  console.log(fitLine(`${BLUE}╰${'─'.repeat(innerWidth)}╯${RESET}`));
+  console.log(`${BLUE}╰${'─'.repeat(innerWidth)}╯${RESET}`);
 }
 
 /** Render a welcome header card for the interactive wizard. */
@@ -550,6 +579,7 @@ export async function promptInput(promptText, defaultVal = '', validateFn = null
       const val = raw || defaultVal;
       if (!validateFn) {
         if (process.stdout.isTTY) {
+          process.stdout.write(`${ESC}1A\r${ESC}2K`);
           console.log(`${GREEN}✓${RESET} ${BOLD}${cleanPrompt}:${RESET} ${CYAN}${val || '(none)'}${RESET}`);
         }
         return val;
@@ -557,6 +587,7 @@ export async function promptInput(promptText, defaultVal = '', validateFn = null
       const err = validateFn(val);
       if (!err) {
         if (process.stdout.isTTY) {
+          process.stdout.write(`${ESC}1A\r${ESC}2K`);
           console.log(`${GREEN}✓${RESET} ${BOLD}${cleanPrompt}:${RESET} ${CYAN}${val || '(none)'}${RESET}`);
         }
         return val;
@@ -586,6 +617,7 @@ export async function promptYesNo(promptText, defaultYes = false) {
         continue;
       }
       if (process.stdout.isTTY) {
+        process.stdout.write(`${ESC}1A\r${ESC}2K`);
         console.log(`${GREEN}✓${RESET} ${BOLD}${cleanPrompt}:${RESET} ${CYAN}${answer ? 'Yes' : 'No'}${RESET}`);
       }
       return answer;
