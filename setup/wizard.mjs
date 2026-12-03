@@ -7,6 +7,7 @@ import { runLaneCheck } from '../bootstrap/check-lanes.mjs';
 import { isValidRepoName, validateConfig } from '../core/config.mjs';
 import { findSkillFile, resolveReviewScript } from '../core/skills.mjs';
 import {
+  buildBootstrapArgs,
   buildLaneEntry,
   buildSystemdUnits,
   buildWorkflowYaml,
@@ -60,10 +61,10 @@ function parseArgs(argv) {
   return opts;
 }
 
-function runBootstrapIfNeeded(skipBootstrap) {
+function runBootstrapIfNeeded(skipBootstrap, configPath) {
   if (skipBootstrap) return;
   const script = path.resolve('bootstrap', 'install.mjs');
-  const res = spawnSync(process.execPath, [script], { stdio: 'inherit' });
+  const res = spawnSync(process.execPath, buildBootstrapArgs(script, configPath), { stdio: 'inherit' });
   if (res.status !== 0) {
     throw new Error('Bootstrap check failed; fix the issue above and re-run setup.');
   }
@@ -308,7 +309,7 @@ async function configureIdentity(currentIdentity) {
   return { mode: 'github-app', appId, installationId, privateKeyPath: expandHome(rawKeyPath) };
 }
 
-async function configureProfile(existingProfiles, { clis, configScript, initialLanes }) {
+async function configureProfile(existingProfiles, { clis, configScript, initialLanes, reviewScript: configuredReviewScript = null }) {
   let lanes = initialLanes;
   const existingNames = Object.keys(existingProfiles);
   let profileName = '';
@@ -400,7 +401,7 @@ async function configureProfile(existingProfiles, { clis, configScript, initialL
   const minConfidence = minConfidenceInput.trim() === '' ? undefined : Number(minConfidenceInput);
 
   if (await promptYesNo('Run `review-pr.mjs --check` right now to test both lanes?', true)) {
-    const reviewScript = resolveReviewScript(null);
+    const reviewScript = resolveReviewScript(configuredReviewScript);
     if (reviewScript) {
       const checkRes = runLaneCheck({
         script: reviewScript,
@@ -616,7 +617,7 @@ function printConfigSummaryCard(config, configPath) {
 
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
-  runBootstrapIfNeeded(opts.skipBootstrap);
+  runBootstrapIfNeeded(opts.skipBootstrap, opts.configPath);
 
   const clis = discoverReviewCapableClis();
   if (clis.length === 0) {
@@ -648,7 +649,12 @@ async function main() {
 
   printBanner(2, 4, 'Reviewer Lanes & Profile');
   do {
-    const profRes = await configureProfile(config.profiles, { clis, configScript, initialLanes: lanes });
+    const profRes = await configureProfile(config.profiles, {
+      clis,
+      configScript,
+      initialLanes: lanes,
+      reviewScript: config.defaults?.reviewScript ?? null,
+    });
     lanes = profRes.lanes;
     config.profiles[profRes.profileName] = profRes.profile;
   } while (await promptYesNo('Add or edit another profile?', false));

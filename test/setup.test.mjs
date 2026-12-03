@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { findSkillFile } from '../core/skills.mjs';
-import { buildLaneEntry, buildSystemdUnits, buildWorkflowYaml, loadGlobalLanesDoc, upsertLaneViaDelegateSetup } from '../setup/lib.mjs';
+import { buildBootstrapArgs, buildLaneEntry, buildSystemdUnits, buildWorkflowYaml, loadGlobalLanesDoc, upsertLaneViaDelegateSetup } from '../setup/lib.mjs';
 import { computeWindow, filterOptions, fitLine, formatDisplayPath, selectMany, visibleLength } from '../setup/ui.mjs';
 
 test('setup helpers build lane entries, quoted workflow yaml without inline expressions, and quoted systemd units', () => {
@@ -15,6 +15,15 @@ test('setup helpers build lane entries, quoted workflow yaml without inline expr
   assert.deepEqual(
     buildLaneEntry({ implementer: 'agy', effort: 'medium' }),
     { implementer: 'agy', effort: 'medium' }
+  );
+
+  assert.deepEqual(
+    buildBootstrapArgs('/opt/factory/bootstrap/install.mjs', '/tmp/factory.config.json'),
+    ['/opt/factory/bootstrap/install.mjs', '--config', '/tmp/factory.config.json']
+  );
+  assert.deepEqual(
+    buildBootstrapArgs('/opt/factory/bootstrap/install.mjs', ''),
+    ['/opt/factory/bootstrap/install.mjs']
   );
 
   const yml = buildWorkflowYaml({

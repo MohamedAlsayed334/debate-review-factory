@@ -102,6 +102,11 @@ export function upsertLaneViaDelegateSetup({ delegateConfigScript, laneName, lan
   return doc.lanes;
 }
 
+/** Build argv for the bootstrap check, forwarding `--config` only when a path is set. */
+export function buildBootstrapArgs(scriptPath, configPath) {
+  return configPath ? [scriptPath, '--config', configPath] : [scriptPath];
+}
+
 /** Render a `.github/workflows/debate-review.yml` file for a CI-enabled repo. */
 export function buildWorkflowYaml({ factoryDir, configPath, nodePath = process.execPath, runnerLabel = 'self-hosted' }) {
   const ciScript = path.join(factoryDir, 'ci', 'ci-run.mjs');
