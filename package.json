@@ -34,6 +34,7 @@
     "check": "node bootstrap/check-lanes.mjs",
     "setup": "node setup/wizard.mjs",
     "poll": "node poller/poll.mjs",
+    "poll:watch": "node poller/poll.mjs --watch",
     "ci": "node ci/ci-run.mjs",
     "test": "node --test test/*.test.mjs"
   }
