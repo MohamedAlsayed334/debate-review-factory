@@ -61,6 +61,15 @@ example:
 Create that file with `chmod 600` if your CLIs need environment-based credentials. Do not put those
 keys in `profiles.*.env`; secret-looking keys are rejected there.
 
+### macOS and Windows (`poll` mode)
+
+The Node.js scripts (`poller/poll.mjs`, `ci/ci-run.mjs`, `setup/wizard.mjs`) use Node built-ins and
+run on Linux, macOS, and Windows, but **`systemd` is Linux-only**:
+
+- **macOS:** Use a `launchd` LaunchAgent or `cron` (`*/3 * * * * cd /path/to/debate-review-factory && /usr/local/bin/node poller/poll.mjs`).
+- **Windows:** Use **Task Scheduler** to run `node C:\path\to\debate-review-factory\poller\poll.mjs` every 3 minutes (or run inside **WSL2** with `systemd` enabled).
+- **CI mode (`ci` / `both`):** GitHub's `actions/runner` service works natively on Linux, macOS, and Windows.
+
 ## CI mode (`ci` and `both`)
 
 Setup generates `generated/debate-review.yml`. Copy it into **each CI-enabled repo** as
