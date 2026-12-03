@@ -6,11 +6,12 @@ Next: [Troubleshooting](troubleshooting.md)
 ## Commands
 
 ```bash
-npm run setup     [-- --config PATH --skip-bootstrap]
-npm run bootstrap [-- --check-only --update --config PATH]
-npm run check     [-- --config PATH (--profile NAME | --main-lane LANE --debate-lane LANE) --timeout DUR]
-npm run poll      [-- --dry-run --config PATH]
-npm run ci        [-- --repo OWNER/REPO --pr N --dry-run --config PATH]
+npm run setup      [-- --config PATH --skip-bootstrap]
+npm run bootstrap  [-- --check-only --update --config PATH]
+npm run check      [-- --config PATH (--profile NAME | --main-lane LANE --debate-lane LANE) --timeout DUR]
+npm run poll       [-- --dry-run --watch --interval SEC --config PATH]
+npm run poll:watch [-- --interval SEC --dry-run --config PATH]
+npm run ci         [-- --repo OWNER/REPO --pr N --dry-run --config PATH]
 npm test
 ```
 
@@ -21,7 +22,8 @@ What each one is for:
 | `npm run setup` | Interactive wizard: skills, lanes, profiles, repos, deployment files. | Writes config, global lanes, and `generated/`. |
 | `npm run bootstrap` | Install/verify skills, tools, config, and lane references. | Installs skills only when missing or `--update`. |
 | `npm run check` | Run the installed skill's `review-pr.mjs --check` per profile. | No repo/config/state writes; writes only temp check artifacts under `/tmp`. Prints `ok`/`FAIL` per role. |
-| `npm run poll` | Poll open PRs and review them. | Posts reviews/statuses and writes `state/`. |
+| `npm run poll` | Poll open PRs and review them (one-shot by default, or continuous with `--watch`). | Posts reviews/statuses and writes `state/` (unless `--dry-run`). |
+| `npm run poll:watch` | Run `poll` continuously in a sequential loop (default 180s). | Posts reviews/statuses and writes `state/` (unless `--dry-run`). |
 | `npm run ci` | Review one PR from CI. | Posts reviews/statuses and writes `state/`. |
 | `npm test` | Run the `node:test` suites. | No (tests must use `/tmp` paths). |
 

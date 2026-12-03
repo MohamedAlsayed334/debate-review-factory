@@ -53,6 +53,7 @@ All policy lives in the host's `config/factory.config.json`, never in the review
 - `npm test` — run `node --test test/*.test.mjs`.
 - `npm run setup` — run the interactive wizard (`node setup/wizard.mjs`).
 - `npm run poll` — poll configured repos and post real reviews/statuses.
+- `npm run poll:watch` — run `poll` continuously in a sequential loop (default `--interval 180`s).
 - `npm run poll -- --dry-run` — preview eligible reviews without claiming, posting, or enforcing the
   daily limit.
 - `npm run ci` — review one PR (`node ci/ci-run.mjs`; pass `--repo OWNER/REPO --pr N` or set

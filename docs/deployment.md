@@ -61,6 +61,20 @@ example:
 Create that file with `chmod 600` if your CLIs need environment-based credentials. Do not put those
 keys in `profiles.*.env`; secret-looking keys are rejected there.
 
+### Built-in watch mode (containers / no scheduler)
+
+If `systemd` or `cron` is unavailable (for example, inside a minimal container or during local
+development), use the built-in sequential watch loop:
+
+```bash
+npm run poll:watch                     # polls every 180s (3m)
+npm run poll -- --watch --interval 60  # custom interval (10–86400s)
+```
+
+- Cycles run sequentially (the next sleep starts *after* the current poll finishes, preventing overlap).
+- `SIGINT` / `SIGTERM` stops the loop cleanly after any in-flight check or immediately if idle.
+- `--watch --dry-run` is allowed for terminal previews (since `--dry-run` does not write `.result.json`, eligible PRs are previewed each cycle).
+
 ### macOS and Windows (`poll` mode)
 
 The Node.js scripts (`poller/poll.mjs`, `ci/ci-run.mjs`, `setup/wizard.mjs`) use Node built-ins and
