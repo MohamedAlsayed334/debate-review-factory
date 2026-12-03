@@ -26,7 +26,9 @@
       "debateLane": "review-debate",
       "env": {},
       "onFindings": "block",
-      "onTooLarge": "block"
+      "onTooLarge": "block",
+      "minConfidence": 0.6,
+      "contested": "drop"
     }
   },
   "repos": {

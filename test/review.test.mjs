@@ -148,10 +148,29 @@ test('draft->ready on same SHA reviews PR, and already-handled SHA skips debounc
     assert.deepEqual(readyRes, { outcome: 'done', counts: { p0: 0, p1: 0, p2: 0 } });
     assert.equal(sleepCalls, 1);
 
+    const reviewCalls = ctx.readReviewCalls();
+    const lastCall = reviewCalls[reviewCalls.length - 1];
+    assert.ok(!lastCall.includes('--min-confidence'));
+    assert.ok(!lastCall.includes('--contested'));
+
     // Next poll for already-done SHA does NOT sleep
     const repeatRes = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', sleep, log: () => {} });
     assert.equal(repeatRes.outcome, 'already-handled');
     assert.equal(sleepCalls, 1);
+
+    // An explicit profile policy is forwarded to the skill.
+    ctx.config.profiles.strict.minConfidence = 0.8;
+    ctx.config.profiles.strict.contested = 'drop';
+    ctx.setPR({ ...samplePR, headRefOid: 'sha222' });
+    ctx.setReview({
+      exitCode: 0,
+      runJson: { pr: { head: 'sha222' }, stages: { main: { doc: { findings: [] } }, debate: { doc: { new_findings: [] } } } },
+    });
+    const explicitRes = await reviewIfEligible({ config: ctx.config, repo: 'owner/repo', prNumber: 10, source: 'poll', sleep, log: () => {} });
+    assert.deepEqual(explicitRes, { outcome: 'done', counts: { p0: 0, p1: 0, p2: 0 } });
+    const explicitCall = ctx.readReviewCalls().at(-1);
+    assert.equal(explicitCall[explicitCall.indexOf('--min-confidence') + 1], '0.8');
+    assert.equal(explicitCall[explicitCall.indexOf('--contested') + 1], 'drop');
   } finally {
     ctx.cleanup();
   }

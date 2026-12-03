@@ -28,6 +28,8 @@ function makeValidConfig() {
         env: { OPENCODE_CONFIG_DIR: '/home/bot/.opencode-b' },
         onFindings: 'block',
         onTooLarge: 'block',
+        minConfidence: 0.7,
+        contested: 'drop',
       },
     },
     repos: {
@@ -54,11 +56,30 @@ test('valid config loads and resolves repo case-insensitively with overrides', (
   assert.equal(resolved.limits.stageTimeoutSec, 1800);
   assert.equal(resolved.limits.reviewTimeoutSec, 5400);
   assert.equal(resolved.onTooLarge, 'block');
+  assert.equal(resolved.minConfidence, 0.7);
+  assert.equal(resolved.contested, 'drop');
   assert.equal(resolved.profile.mainLane, 'oc-model-a');
   assert.equal(resolved.profile.debateLane, 'oc-model-b');
   assert.equal(resolveRepo(cfg, 'Alice/Other'), null);
 
   fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test('minConfidence and contested stay undefined unless explicitly configured', () => {
+  const raw = {
+    schemaVersion: 1,
+    profiles: {
+      def: { mainLane: 'a', debateLane: 'b', onFindings: 'comment' },
+    },
+    repos: {
+      'owner/repo': { profile: 'def', trigger: 'poll', authors: ['owner'] },
+    },
+  };
+  const cfg = validateConfig(raw);
+  const resolved = resolveRepo(cfg, 'owner/repo');
+  assert.equal(resolved.minConfidence, undefined);
+  assert.equal(resolved.contested, undefined);
+  assert.equal('showSameImplementerWarning' in cfg.defaults, false);
 });
 
 test('config resolves default stateDir cleanly for both config/ and root-level files', () => {
@@ -85,6 +106,9 @@ test('config validation rejects invalid fields, dot segments, dangerous env, and
     ['defaults.stateDir', (c) => { c.defaults.stateDir = 'relative/state'; }],
     ['defaults.maxChangedFiles', (c) => { c.defaults.maxChangedFiles = 0; }],
     ['defaults.debounceSec', (c) => { c.defaults.debounceSec = 9999; }],
+    ['minConfidence must be a number between 0 and 1', (c) => { c.defaults.minConfidence = 1.5; }],
+    ['minConfidence must be a number between 0 and 1', (c) => { c.profiles['opencode-pair'].minConfidence = -0.1; }],
+    ['contested must be one of', (c) => { c.defaults.contested = 'keep'; }],
     ['reviewTimeoutSec must be >=', (c) => { c.defaults.stageTimeoutSec = 3000; c.defaults.reviewTimeoutSec = 1000; }],
     ['Unknown key', (c) => { c.extraTop = true; }],
     ['Unknown key', (c) => { c.profiles['opencode-pair'].extra = 1; }],

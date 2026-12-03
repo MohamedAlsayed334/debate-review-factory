@@ -209,6 +209,8 @@ test('docker sandbox strips GitHub tokens, mounts /work read-only, removes agent
       baseSha: 'base-docker',
       mainLane: 'lane-main',
       debateLane: 'lane-debate',
+      minConfidence: 0.7,
+      contested: 'drop',
       sandbox: {
         mode: 'docker',
         image: 'reviewer:test',
@@ -247,6 +249,8 @@ test('docker sandbox strips GitHub tokens, mounts /work read-only, removes agent
     assert.ok(args.includes('--debate-lane') && args.includes('lane-debate'));
     assert.ok(args.includes('--out-dir') && args.includes('/out'));
     assert.ok(args.includes('--timeout') && args.includes('60s'));
+    assert.ok(args.includes('--contested') && args.includes('drop'));
+    assert.ok(args.includes('--min-confidence') && args.includes('0.7'));
     assert.ok(args.some((arg) => arg.endsWith(':/work:ro')));
     assert.ok(args.some((arg) => arg.endsWith(':/out:rw')));
 

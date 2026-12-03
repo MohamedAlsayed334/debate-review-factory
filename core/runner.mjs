@@ -26,6 +26,8 @@ export function runReview({
   prUrl,
   mainLane,
   debateLane,
+  minConfidence = undefined,
+  contested = undefined,
   env = {},
   dryRun = false,
   outDir = null,
@@ -46,6 +48,8 @@ export function runReview({
     '--timeout',
     `${stageTimeoutSec}s`,
   ];
+  if (contested) args.push('--contested', contested);
+  if (minConfidence !== undefined) args.push('--min-confidence', String(minConfidence));
   if (outDir) args.push('--out-dir', outDir);
   if (dryRun) args.push('--dry-run');
 

@@ -14,6 +14,8 @@ const DEFAULT_KEYS = new Set([
   'reviewTimeoutSec',
   'onTooLarge',
   'commentOnTooLarge',
+  'minConfidence',
+  'contested',
   'sandbox',
 ]);
 const PROFILE_KEYS = new Set([
@@ -23,6 +25,8 @@ const PROFILE_KEYS = new Set([
   'onFindings',
   'onTooLarge',
   'commentOnTooLarge',
+  'minConfidence',
+  'contested',
 ]);
 const REPO_KEYS = new Set([
   'profile',
@@ -121,6 +125,15 @@ function validateLimitsAndPolicies(obj, context) {
   }
   if (obj.commentOnTooLarge !== undefined && typeof obj.commentOnTooLarge !== 'boolean') {
     throw new Error(`${context}.commentOnTooLarge must be a boolean`);
+  }
+  if (obj.minConfidence !== undefined) {
+    if (typeof obj.minConfidence !== 'number' || !Number.isFinite(obj.minConfidence)
+      || obj.minConfidence < 0 || obj.minConfidence > 1) {
+      throw new Error(`${context}.minConfidence must be a number between 0 and 1`);
+    }
+  }
+  if (obj.contested !== undefined) {
+    validateEnum(obj.contested, ['post', 'drop'], `${context}.contested`);
   }
 }
 
@@ -253,6 +266,8 @@ function validateProfile(name, profile) {
     onFindings: profile.onFindings,
     ...(profile.onTooLarge !== undefined ? { onTooLarge: profile.onTooLarge } : {}),
     ...(profile.commentOnTooLarge !== undefined ? { commentOnTooLarge: profile.commentOnTooLarge } : {}),
+    ...(profile.minConfidence !== undefined ? { minConfidence: profile.minConfidence } : {}),
+    ...(profile.contested !== undefined ? { contested: profile.contested } : {}),
   };
 }
 
@@ -398,6 +413,8 @@ export function resolveRepo(config, repoName) {
     },
     onTooLarge: repo.onTooLarge ?? profile.onTooLarge ?? config.defaults.onTooLarge,
     commentOnTooLarge: repo.commentOnTooLarge ?? profile.commentOnTooLarge ?? config.defaults.commentOnTooLarge,
+    minConfidence: profile.minConfidence ?? config.defaults.minConfidence,
+    contested: profile.contested ?? config.defaults.contested,
     reviewScript,
     stateDir: config.defaults.stateDir,
     sandbox: {

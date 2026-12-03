@@ -37,6 +37,7 @@ Manual path:
 ```bash
 npm run bootstrap
 cp config/factory.config.example.json config/factory.config.json
+npm run check              # run the skill's `--check` against configured lanes
 npm run poll -- --dry-run
 ```
 
@@ -91,5 +92,5 @@ The host prepares the PR checkout, mounts it read-only at `/work`, runs the revi
 ## Tests
 
 ```bash
-npm test   # 33 tests
+npm test   # 43 tests
 ```

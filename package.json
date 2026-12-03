@@ -8,6 +8,7 @@
   },
   "scripts": {
     "bootstrap": "node bootstrap/install.mjs",
+    "check": "node bootstrap/check-lanes.mjs",
     "setup": "node setup/wizard.mjs",
     "poll": "node poller/poll.mjs",
     "ci": "node ci/ci-run.mjs",

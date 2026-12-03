@@ -35,7 +35,8 @@ All policy lives in the host's `config/factory.config.json`, never in the review
 - `ci/ci-run.mjs` — CI entrypoint for one PR (`resolveCiTarget`, `runCi`, `parseArgs`).
 - `setup/` — interactive setup wizard (`wizard.mjs`, `lib.mjs`, `ui.mjs`).
 - `bootstrap/install.mjs` — installs/verifies `debate-review` and `delegate-skills`, checks Node/git/gh,
-  and validates configured lanes.
+  and validates configured lanes. `bootstrap/check-lanes.mjs` is a thin `npm run check` wrapper around
+  the installed skill's own `review-pr.mjs --check`.
 - `templates/debate-review.yml` — GitHub Actions workflow template for CI mode.
 - `test/` — `node:test` suites for each core module and the entrypoints.
 - `docs/USAGE.md` — full usage/config/deployment guide; `docs/plan.md` — architecture and scope.
@@ -55,6 +56,9 @@ All policy lives in the host's `config/factory.config.json`, never in the review
   `FACTORY_REPO` / `FACTORY_PR`, with `GITHUB_EVENT_PATH` as a fallback).
 - `npm run bootstrap` — install/verify skills and validate config/lanes (`-- --check-only` and
   `-- --update` are supported).
+- `npm run check` — run the installed skill's own `review-pr.mjs --check` for every configured
+  profile (or one with `-- --profile NAME`, or an explicit pair with `-- --main-lane` /
+  `-- --debate-lane`); the factory prints the skill's output and warning unchanged.
 - `npm run install-skills` — **does not exist** in `package.json`; use `npm run bootstrap` (or
   `npm run setup`) to install skills.
 

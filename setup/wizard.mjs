@@ -3,6 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { runLaneCheck } from '../bootstrap/check-lanes.mjs';
 import { isValidRepoName, validateConfig } from '../core/config.mjs';
 import { findSkillFile, resolveReviewScript } from '../core/skills.mjs';
 import {
@@ -377,14 +378,35 @@ async function configureProfile(existingProfiles, { clis, configScript, initialL
 
   const commentOnTooLarge = await promptYesNo('Post a PR comment advising to split huge PRs?', prevProfile.commentOnTooLarge ?? true);
 
+  const contested = await selectOne({
+    title: `When the debate refutes a finding but the main reviewer keeps it (profile "${profileName}")`,
+    options: [
+      { label: 'skill default — let the installed skill decide (recommended)', value: undefined },
+      { label: 'post — keep it in the review, tagged contested', value: 'post' },
+      { label: 'drop — omit it from the review', value: 'drop' },
+    ],
+    initialIndex: prevProfile.contested === 'post' ? 1 : prevProfile.contested === 'drop' ? 2 : 0,
+  });
+
+  const minConfidenceInput = await promptInput(
+    'Minimum finding confidence to keep (0–1, blank = skill default)',
+    prevProfile.minConfidence !== undefined ? String(prevProfile.minConfidence) : '',
+    (v) => {
+      if (v.trim() === '') return null;
+      const n = Number(v);
+      return Number.isFinite(n) && n >= 0 && n <= 1 ? null : 'must be a number between 0 and 1';
+    }
+  );
+  const minConfidence = minConfidenceInput.trim() === '' ? undefined : Number(minConfidenceInput);
+
   if (await promptYesNo('Run `review-pr.mjs --check` right now to test both lanes?', true)) {
     const reviewScript = resolveReviewScript(null);
     if (reviewScript) {
-      const checkRes = spawnSync(
-        process.execPath,
-        [reviewScript, '--check', '--main-lane', mainSel.laneName, '--debate-lane', debateSel.laneName],
-        { stdio: 'inherit' }
-      );
+      const checkRes = runLaneCheck({
+        script: reviewScript,
+        mainLane: mainSel.laneName,
+        debateLane: debateSel.laneName,
+      });
       if (checkRes.status !== 0) {
         const cont = await promptYesNo('Lane check failed above. Keep this profile anyway?', false);
         if (!cont) throw new Error('Setup aborted because lane check failed.');
@@ -402,6 +424,8 @@ async function configureProfile(existingProfiles, { clis, configScript, initialL
       onFindings,
       onTooLarge,
       commentOnTooLarge,
+      ...(minConfidence !== undefined ? { minConfidence } : {}),
+      ...(contested !== undefined ? { contested } : {}),
     },
   };
 }
@@ -576,7 +600,7 @@ function printConfigSummaryCard(config, configPath) {
     'Profiles :',
   ];
   for (const [name, p] of Object.entries(config.profiles)) {
-    rows.push(`  • ${name}: ${p.mainLane} vs ${p.debateLane} | findings=${p.onFindings} | too-large=${p.onTooLarge || 'warn'}`);
+    rows.push(`  • ${name}: ${p.mainLane} vs ${p.debateLane} | findings=${p.onFindings} | too-large=${p.onTooLarge || 'warn'} | contested=${p.contested ?? config.defaults.contested ?? 'skill default'} | minConfidence=${p.minConfidence ?? config.defaults.minConfidence ?? 'skill default'}`);
   }
   const repoEntries = Object.entries(config.repos);
   rows.push(`Repos (${repoEntries.length}) :`);

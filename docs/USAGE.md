@@ -53,7 +53,7 @@ npm run setup
 2. **Discovers read-only reviewer CLIs.** It keeps only CLIs whose discovery report includes `readOnly`.
 3. **Loads global lanes.** It reads only the global `~/.config/delegate-skills/config.json` (or `$XDG_CONFIG_HOME/delegate-skills/config.json`). Repository-local `.delegate/config.json` files are intentionally ignored.
 4. **Asks for identity.** `gh` CLI account (default) or an optional GitHub App.
-5. **Creates profiles.** For each profile you pick or create a main lane and a debate lane, optional model/effort/variant dials, `onFindings`, `onTooLarge`, and whether to post the too-large split-advice comment. It offers to run `review-pr.mjs --check` to test both lanes.
+5. **Creates profiles.** For each profile you pick or create a main lane and a debate lane, optional model/effort/variant dials, `onFindings`, `onTooLarge`, whether to post the too-large split-advice comment, and the optional `contested`/`minConfidence` policy. It offers to run `review-pr.mjs --check` to test both lanes.
 6. **Configures repositories.** It lists repos with `gh repo list`, lets you multi-select, assigns a profile, trigger (`poll`, `ci`, or `both`), allowed authors, and `maxChangedFiles`. If any repo uses CI, it also asks for the self-hosted runner label.
 7. **Saves the factory config.** It writes `config/factory.config.json` by default, with mode `0600`. An existing config is validated first and can be edited or replaced after confirmation. Use `--config <path>` or `FACTORY_CONFIG` to choose another path.
 8. **Generates deployment files.** For poll/both repos it writes `generated/systemd/debate-review-poller.service` and `.timer`. For ci/both repos it writes `generated/debate-review.yml`. It then prints the exact next commands.
@@ -113,6 +113,16 @@ npm run bootstrap -- --check-only --config /path/to/factory.config.json
 
 `--check-only` verifies skills, CLIs, and config without installing anything. `--update` reinstalls/updates the skills.
 
+### Check both lanes before a PR waits on them
+
+```bash
+npm run check
+npm run check -- --profile strict
+npm run check -- --main-lane review-main --debate-lane review-debate
+```
+
+`npm run check` runs the installed skill's own `review-pr.mjs --check` once per configured profile (or one profile with `--profile`), streams its output live, and exits non-zero if any lane fails. The skill starts each reviewer on a one-line read-only brief and owns the same-implementer warning; the factory prints that output unchanged and never re-detects reviewer identity itself. Pass `--main-lane`/`--debate-lane` to check a pair without reading the factory config.
+
 ## Choosing reviewers and profiles
 
 ### Lanes: any two read-only reviewers
@@ -141,7 +151,7 @@ You can use **any two lanes**, including:
 - different CLIs, e.g. `agy` + `opencode`, `claude` + `codex`, `copilot` + `grok`;
 - lanes with different effort/variant dials, when the CLI supports them.
 
-The two lane **names** in a profile must be different (`mainLane !== debateLane`). The underlying model or implementer may be the same, though two genuinely different reviewers make the debate more useful. `review-pr.mjs --check` prints a warning when both roles resolve to the same implementer.
+The two lane **names** in a profile must be different (`mainLane !== debateLane`). The underlying model or implementer may be the same, though two genuinely different reviewers make the debate more useful. The installed skill decides whether to warn about a duplicate reviewer; `npm run check` prints that warning unchanged. If the installed skill is model-aware, two different models on one implementer are a valid pair.
 
 `npm run bootstrap` verifies that every lane referenced by a profile exists in the global lane map. Core config validation does not read the global lane file, so a config can be syntactically valid while referencing a lane that is not installed; bootstrap catches that.
 
@@ -165,7 +175,9 @@ A profile bundles the lane pair and policy. Profile names must match `^[a-z0-9][
     "env": {},
     "onFindings": "block",
     "onTooLarge": "block",
-    "commentOnTooLarge": true
+    "commentOnTooLarge": true,
+    "minConfidence": 0.6,
+    "contested": "drop"
   }
 }
 ```
@@ -195,6 +207,15 @@ Oversized PRs are those whose changed-file count is **greater than** `maxChanged
 `commentOnTooLarge: true` (the default) posts one PR comment with the marker `<!-- debate-review-too-large -->` explaining the file count and limit. The marker is checked across existing comments, so repeated pushes do not spam the PR. Set it to `false` to skip the comment; the status is still published.
 
 `onTooLarge` and `commentOnTooLarge` can be set at the defaults, profile, or repo level. Resolution is `repo` → `profile` → `defaults`.
+
+### `minConfidence` and `contested`
+
+Both are optional and are forwarded to `review-pr.mjs` only when set. When omitted, the installed skill's own defaults apply (`0.5` and `post` on current releases), so a skill upgrade does not silently keep an old factory default.
+
+- `minConfidence` — number from `0` to `1`. Drops main and debate findings below this confidence.
+- `contested` — `post` keeps a finding the debate refuted, tagged contested; `drop` omits it.
+
+Both can be set at the defaults or profile level. They are not repo-level overrides. The setup wizard leaves them unset unless you choose a value, so the skill's defaults stay in control.
 
 ## Triggers and deployment
 
@@ -587,6 +608,7 @@ There is no per-repo `sandbox` or `env`. Sandbox settings are global under `defa
 ```bash
 npm run setup [-- --config PATH --skip-bootstrap]
 npm run bootstrap [-- --check-only --update --config PATH]
+npm run check [-- --profile NAME --main-lane LANE --debate-lane LANE --timeout DUR]
 npm run poll [-- --dry-run --config PATH]
 npm run ci [-- --repo OWNER/REPO --pr N --dry-run --config PATH]
 npm test
@@ -667,7 +689,7 @@ If `curl -4` succeeds quickly and `curl -6` hangs or times out, the problem is I
 
 ### `review-pr.mjs --check`
 
-Use the check to prove both lanes start, are authenticated, and can return JSON before a real PR waits on them. It starts each reviewer with a one-line read-only brief, reads no project files, and exits `1` if either role fails.
+Use the check to prove both lanes start, are authenticated, and can return JSON before a real PR waits on them. It starts each reviewer with a one-line read-only brief, reads no project files, and exits `1` if either role fails. `npm run check` runs the same check once per configured profile and streams its output (including the skill's same-implementer warning) unchanged.
 
 ```bash
 node ~/.agents/skills/debate-review/scripts/review-pr.mjs \

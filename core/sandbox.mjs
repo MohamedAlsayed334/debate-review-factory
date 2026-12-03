@@ -273,6 +273,8 @@ export function buildDockerArgs({
   baseSha,
   mainLane,
   debateLane,
+  minConfidence = undefined,
+  contested = undefined,
   stageTimeoutSec = 1800,
   containerEnv = {},
 }) {
@@ -319,6 +321,8 @@ export function buildDockerArgs({
     '--timeout',
     `${stageTimeoutSec}s`
   );
+  if (contested) args.push('--contested', contested);
+  if (minConfidence !== undefined) args.push('--min-confidence', String(minConfidence));
 
   return args;
 }
@@ -334,6 +338,8 @@ export function runSandboxReview({
   baseSha = null,
   mainLane,
   debateLane,
+  minConfidence = undefined,
+  contested = undefined,
   sandbox = {},
   env = {},
   ghEnv = null,
@@ -420,6 +426,8 @@ export function runSandboxReview({
         baseSha: resolvedBase,
         mainLane,
         debateLane,
+        minConfidence,
+        contested,
         stageTimeoutSec,
         containerEnv,
       });

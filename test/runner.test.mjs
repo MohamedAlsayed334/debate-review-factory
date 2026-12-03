@@ -33,6 +33,8 @@ if (process.argv.includes('--hang')) {
       prUrl: 'https://github.com/o/r/pull/1',
       mainLane: 'lane-a',
       debateLane: 'lane-b',
+      minConfidence: 0.65,
+      contested: 'drop',
       env: { PATH: '', CUSTOM_VAR: 'ok' },
       stageTimeoutSec: 900,
       timeoutSec: 30,
@@ -46,6 +48,26 @@ if (process.argv.includes('--hang')) {
     assert.ok(recorded.args.includes('--main-lane'));
     assert.ok(recorded.args.includes('lane-a'));
     assert.ok(recorded.args.includes('900s'));
+    assert.ok(recorded.args.includes('--contested'));
+    assert.ok(recorded.args.includes('drop'));
+    assert.ok(recorded.args.includes('--min-confidence'));
+    assert.ok(recorded.args.includes('0.65'));
+
+    // 0 is a valid threshold and must not be dropped by a truthiness check.
+    const r0 = runReview({
+      script,
+      prUrl: 'https://github.com/o/r/pull/1',
+      mainLane: 'a',
+      debateLane: 'b',
+      minConfidence: 0,
+      contested: 'post',
+      env: { PATH: '' },
+      timeoutSec: 30,
+    });
+    await r0.promise;
+    const recordedZero = JSON.parse(fs.readFileSync(envOut, 'utf8'));
+    assert.equal(recordedZero.args[recordedZero.args.indexOf('--min-confidence') + 1], '0');
+    assert.equal(recordedZero.args[recordedZero.args.indexOf('--contested') + 1], 'post');
 
     // Timeout watchdog terminates a hung child
     fs.writeFileSync(
