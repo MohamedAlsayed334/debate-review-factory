@@ -2,6 +2,29 @@
   "name": "debate-review-factory",
   "version": "0.1.0",
   "private": true,
+  "description": "Portable two-reviewer PR review service: two read-only CLI/model lanes debate a pull request, then one consolidated review and a gating `debate-review` status/check are posted.",
+  "keywords": [
+    "github",
+    "pull-request",
+    "code-review",
+    "debate-review",
+    "delegate-skills",
+    "gh",
+    "github-app",
+    "ci",
+    "systemd",
+    "automation"
+  ],
+  "homepage": "https://github.com/MohamedAlsayed334/debate-review-factory#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/MohamedAlsayed334/debate-review-factory.git"
+  },
+  "bugs": {
+    "url": "https://github.com/MohamedAlsayed334/debate-review-factory/issues"
+  },
+  "license": "MIT",
+  "author": "Mohamed Alsayed (https://github.com/MohamedAlsayed334)",
   "type": "module",
   "engines": {
     "node": ">=18"
