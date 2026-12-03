@@ -39,7 +39,10 @@ All policy lives in the host's `config/factory.config.json`, never in the review
   the installed skill's own `review-pr.mjs --check`.
 - `templates/debate-review.yml` — GitHub Actions workflow template for CI mode.
 - `test/` — `node:test` suites for each core module and the entrypoints.
-- `docs/USAGE.md` — full usage/config/deployment guide; `docs/plan.md` — architecture and scope.
+- `docs/USAGE.md` — documentation index. The split guides are `docs/getting-started.md`,
+  `docs/configuration.md`, `docs/deployment.md`, `docs/github-app.md`, `docs/docker.md`,
+  `docs/commands.md`, `docs/troubleshooting.md`, and `docs/development.md`; `docs/plan.md` is the
+  architecture and scope doc.
 - `systemd/` — poller service and timer templates.
 - `Dockerfile` — minimal non-root `node:24-slim` sandbox image with skills and without `gh`.
 - `config/factory.config.example.json` — example config. `config/factory.config.json`, `state/`, and
@@ -77,3 +80,26 @@ All policy lives in the host's `config/factory.config.json`, never in the review
   `.gitignore` already excludes `config/factory.config.json`, `state/`, `generated/`, `node_modules/`,
   `.env`, `*.pem`, and `*.log`. Do not run setup with `sudo`.
 - **After edits**: always run `npm test`.
+
+## Git Commits messages
+
+Follow Conventional Commits:: `<type>(<optional scope>): <summary>` — e.g. `feat(auth): add password reset flow`
+- Allowed types:  
+  - `feat` — new feature
+  - `fix` — bug fix
+  - `refactor` — code change that is neither feat nor fix
+  - `docs` — documentation only
+  - `test` — adding or fixing tests
+  - `chore` — tooling, config, dependencies, housekeeping
+  - `perf` — performance improvement
+  - `style` — formatting, whitespace, no logic change
+  - `build` — build system or dependency changes
+  - `ci` — CI/CD configuration changes
+  - `revert` — revert of a previous commit
+- Scope: short lowercase noun for the affected area (`api`, `ui`, `db`, `auth`...). Omit if hard to name.
+- Summary line: imperative mood ("add", not "added"), lowercase start, no trailing period, max ~72 chars.
+- Body (optional, separated by a blank line): what and why, not how. Wrap at ~72 chars.
+- Breaking changes: add `!` after type (e.g. `feat!:` change public API response shape) and a `BREAKING CHANGE:` footer describing the migration.
+- Reference issues in the footer/trailer when applicable: `Closes #42`, `Refs #17`.
+- Never commit secrets, generated files, or unrelated changes in the same commit.
+- One logical change per commit — don't mix unrelated refactors into a feature commit.
