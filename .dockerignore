@@ -1,0 +1,13 @@
+.git
+config/factory.config.json
+state
+generated
+node_modules
+.env
+.env.*
+*.pem
+*.key
+*.log
+opencode.json
+opencode.jsonc
+coverage

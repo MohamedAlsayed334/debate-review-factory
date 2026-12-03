@@ -4,4 +4,12 @@ state/
 generated/
 *.log
 .env
+.env.*
 *.pem
+*.key
+opencode.json
+opencode.jsonc
+coverage/
+*.tgz
+.DS_Store
+reports/
