@@ -1,0 +1,79 @@
+name: Bug report
+description: Report a bug or unexpected behavior in debate-review-factory
+title: "fix: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please redact any tokens, PEM keys, or private URLs before submitting.
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: A clear description of the bug.
+    validations:
+      required: true
+
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      description: Commands, config snippet (redacted), or PR state that triggered the issue.
+      placeholder: |
+        1. Run `npm run poll -- --dry-run`
+        2. Observe ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to happen instead.
+
+  - type: dropdown
+    id: trigger
+    attributes:
+      label: Trigger mode
+      options:
+        - poll (systemd / cron / launchd / watch)
+        - ci (GitHub Actions self-hosted runner)
+        - both
+        - setup / bootstrap / check
+    validations:
+      required: true
+
+  - type: dropdown
+    id: identity
+    attributes:
+      label: Identity mode
+      options:
+        - gh CLI
+        - github-app
+        - Not applicable
+
+  - type: dropdown
+    id: sandbox
+    attributes:
+      label: Sandbox mode
+      options:
+        - host
+        - docker
+        - Not applicable
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS, Node.js version (`node -v`), and `gh --version`.
+      placeholder: "Ubuntu 24.04, Node 24.x, gh 2.x"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs / output
+      render: text
