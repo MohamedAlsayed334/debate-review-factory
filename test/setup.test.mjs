@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { findSkillFile } from '../core/skills.mjs';
-import { buildBootstrapArgs, buildLaneEntry, buildSystemdUnits, buildWorkflowYaml, loadGlobalLanesDoc, runAsync, upsertLaneViaDelegateSetup } from '../setup/lib.mjs';
+import { buildBootstrapArgs, buildLaneEntry, buildSystemdUnits, buildWorkflowYaml, loadGlobalLanesDoc, resolveSetupUser, runAsync, upsertLaneViaDelegateSetup } from '../setup/lib.mjs';
 import { computeWindow, filterOptions, fitLine, formatDisplayPath, selectMany, visibleLength, withSpinner } from '../setup/ui.mjs';
 
 test('setup helpers build lane entries, quoted workflow yaml without inline expressions, and quoted systemd units', () => {
@@ -233,5 +233,21 @@ test('buildSystemdUnits supports custom pollIntervalMin and runAsync/withSpinner
   await assert.rejects(
     () => withSpinner('Failing spinner', async () => { throw new Error('boom'); }),
     /boom/
+  );
+
+  assert.equal(resolveSetupUser({ userInfo: () => ({ username: 'alice' }), env: {} }), 'alice');
+  assert.equal(
+    resolveSetupUser({
+      userInfo: () => { throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' }); },
+      env: { LOGNAME: 'bob' },
+    }),
+    'bob'
+  );
+  assert.equal(
+    resolveSetupUser({
+      userInfo: () => { throw new Error('uv_os_get_passwd ENOENT'); },
+      env: {},
+    }),
+    'container'
   );
 });

@@ -234,6 +234,20 @@ WantedBy=timers.target
   return { service, timer };
 }
 
+/** Resolve the OS username for systemd units without crashing in containers lacking `/etc/passwd`. */
+export function resolveSetupUser({ userInfo = os.userInfo, env = process.env } = {}) {
+  const fromEnv = [env?.USER, env?.LOGNAME, env?.USERNAME]
+    .map((v) => (typeof v === 'string' ? v.trim() : ''))
+    .find(Boolean);
+  try {
+    const info = userInfo();
+    if (info?.username) return info.username;
+  } catch {
+    // Container / UID without /etc/passwd entry (uv_os_get_passwd ENOENT)
+  }
+  return fromEnv || 'container';
+}
+
 /** Return a clean starter config object preserving defaults. */
 export function createStarterConfig() {
   return {

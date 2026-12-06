@@ -13,6 +13,7 @@ import {
   buildWorkflowYaml,
   createStarterConfig,
   loadGlobalLanesDoc,
+  resolveSetupUser,
   runAsync,
   upsertLaneViaDelegateSetup,
 } from './lib.mjs';
@@ -45,18 +46,19 @@ const EFFORT_CHOICES = {
 const HELP = `setup — interactive setup wizard for debate-review-factory
 
 Usage:
-  node setup/wizard.mjs [--config <path>] [--skip-bootstrap] [--help]
+  node setup/wizard.mjs [--config <path>] [--skip-bootstrap] [--skip-systemd] [--help]
 
 What it does:
   1. Ensures \`debate-review\` and \`delegate-skills\` are installed (unless --skip-bootstrap)
   2. Discovers installed CLIs and lets you pick or create ANY two reviewer lanes/models
   3. Configures profiles (\`comment\`/\`block\`, \`onTooLarge\`), identity (\`gh\` or \`github-app\`), and repos (\`poll\`/\`ci\`/\`both\`)
-  4. Saves config after confirmation and prints systemd / CI workflow next steps
+  4. Saves config after confirmation and prints systemd / background / CI deployment next steps
 `;
 
 function parseArgs(argv) {
   const opts = {
     skipBootstrap: false,
+    skipSystemd: false,
     configPath: process.env.FACTORY_CONFIG || path.resolve('config', 'factory.config.json'),
   };
   for (let i = 0; i < argv.length; i += 1) {
@@ -66,6 +68,8 @@ function parseArgs(argv) {
       process.exit(0);
     } else if (arg === '--skip-bootstrap') {
       opts.skipBootstrap = true;
+    } else if (arg === '--skip-systemd') {
+      opts.skipSystemd = true;
     } else if (arg === '--config') {
       if (i + 1 >= argv.length) throw new Error('missing value for --config');
       opts.configPath = path.resolve(argv[++i]);
@@ -610,35 +614,55 @@ async function configureRepos(config, defaultAuthor) {
   }
 }
 
-function writeGeneratedDeploymentFiles(config, configPath, { runnerLabel = 'self-hosted', pollIntervalMin = 3 } = {}) {
+function writeGeneratedDeploymentFiles(
+  config,
+  configPath,
+  { runnerLabel = 'self-hosted', pollIntervalMin = 3, pollDeploy = 'systemd' } = {}
+) {
   const factoryDir = process.cwd();
   const generatedDir = path.join(factoryDir, 'generated');
   const triggers = Object.values(config.repos).map((r) => r.trigger);
   const needsPoll = triggers.some((t) => t === 'poll' || t === 'both');
   const needsCi = triggers.some((t) => t === 'ci' || t === 'both');
 
-  if (needsPoll || needsCi) {
+  if ((needsPoll && pollDeploy === 'systemd') || needsCi) {
     fs.mkdirSync(generatedDir, { recursive: true });
   }
 
-  if (needsPoll) {
-    const user = os.userInfo().username;
-    const units = buildSystemdUnits({ user, factoryDir, configPath, pollIntervalMin });
-    const systemdOut = path.join(generatedDir, 'systemd');
-    fs.mkdirSync(systemdOut, { recursive: true });
-    const serviceFile = path.join(systemdOut, 'debate-review-poller.service');
-    const timerFile = path.join(systemdOut, 'debate-review-poller.timer');
-    fs.writeFileSync(serviceFile, units.service);
-    fs.writeFileSync(timerFile, units.timer);
+  if (needsPoll && pollDeploy === 'systemd') {
+    try {
+      const user = resolveSetupUser();
+      const units = buildSystemdUnits({ user, factoryDir, configPath, pollIntervalMin });
+      const systemdOut = path.join(generatedDir, 'systemd');
+      fs.mkdirSync(systemdOut, { recursive: true });
+      const serviceFile = path.join(systemdOut, 'debate-review-poller.service');
+      const timerFile = path.join(systemdOut, 'debate-review-poller.timer');
+      fs.writeFileSync(serviceFile, units.service);
+      fs.writeFileSync(timerFile, units.timer);
 
+      console.log('');
+      printBox({
+        title: `Next Steps · Polling (every ${pollIntervalMin}m, user "${user}")`,
+        rows: [
+          `sudo cp "${formatDisplayPath(serviceFile)}" /etc/systemd/system/`,
+          `sudo cp "${formatDisplayPath(timerFile)}" /etc/systemd/system/`,
+          'sudo systemctl daemon-reload',
+          'sudo systemctl enable --now debate-review-poller.timer',
+        ],
+      });
+    } catch (err) {
+      printWarn(`Could not generate systemd unit files (${err.message}); config is already saved.`);
+      printInfo(`You can run polling directly via: npm run poll:watch:bg -- --interval ${pollIntervalMin * 60}`);
+    }
+  } else if (needsPoll && pollDeploy === 'background') {
+    const intervalSec = pollIntervalMin * 60;
     console.log('');
     printBox({
-      title: `Next Steps · Polling (every ${pollIntervalMin}m, user "${user}")`,
+      title: `Next Steps · Background Watcher (every ${pollIntervalMin}m / ${intervalSec}s)`,
       rows: [
-        `sudo cp "${formatDisplayPath(serviceFile)}" /etc/systemd/system/`,
-        `sudo cp "${formatDisplayPath(timerFile)}" /etc/systemd/system/`,
-        'sudo systemctl daemon-reload',
-        'sudo systemctl enable --now debate-review-poller.timer',
+        `npm run poll:watch:bg -- --interval ${intervalSec}   # start detached watcher (logs to poller.log)`,
+        'npm run poll:watch:status                            # check if watcher is running',
+        'npm run poll:watch:stop                              # stop watcher cleanly',
       ],
     });
   }
@@ -658,18 +682,27 @@ function writeGeneratedDeploymentFiles(config, configPath, { runnerLabel = 'self
   }
 }
 
-function printConfigSummaryCard(config, configPath, { runnerLabel = 'self-hosted', pollIntervalMin = 3 } = {}) {
+function printConfigSummaryCard(
+  config,
+  configPath,
+  { runnerLabel = 'self-hosted', pollIntervalMin = 3, pollDeploy = 'systemd' } = {}
+) {
   const idStr = config.identity?.mode === 'github-app'
     ? `github-app (appId=${config.identity.appId}, install=${config.identity.installationId})`
     : 'gh CLI account';
   const triggers = Object.values(config.repos).map((r) => r.trigger);
   const needsPoll = triggers.some((t) => t === 'poll' || t === 'both');
   const needsCi = triggers.some((t) => t === 'ci' || t === 'both');
+  const pollModeLabel = pollDeploy === 'systemd'
+    ? 'systemd timer'
+    : pollDeploy === 'background'
+      ? 'background watcher (poll:watch:bg)'
+      : 'manual';
   const rows = [
     `Config   : ${formatDisplayPath(configPath)}`,
     `Identity : ${idStr}`,
     `Defaults : dailyLimit=${config.defaults?.dailyLimit ?? 10}, debounce=${config.defaults?.debounceSec ?? 120}s, maxFiles=${config.defaults?.maxChangedFiles ?? 150}`,
-    ...(needsPoll ? [`Poll     : every ${pollIntervalMin} minute${pollIntervalMin === 1 ? '' : 's'} (systemd timer)`] : []),
+    ...(needsPoll ? [`Poll     : every ${pollIntervalMin} minute${pollIntervalMin === 1 ? '' : 's'} (${pollModeLabel})`] : []),
     ...(needsCi ? [`CI       : runner label "${runnerLabel}"`] : []),
     'Profiles :',
   ];
@@ -742,15 +775,30 @@ async function main() {
 
   const needsPoll = Object.values(config.repos).some((r) => r.trigger === 'poll' || r.trigger === 'both');
   let pollIntervalMin = 3;
+  let pollDeploy = opts.skipSystemd ? 'background' : 'systemd';
   if (needsPoll) {
-    pollIntervalMin = Number(await promptInput(
-      'Polling interval in minutes for systemd timer',
-      '3',
-      (v) => {
-        const n = Number(v);
-        return Number.isInteger(n) && n >= 1 && n <= 1440 ? null : 'must be an integer between 1 and 1440';
-      }
-    ));
+    if (!opts.skipSystemd) {
+      const hasSystemd = fs.existsSync('/run/systemd/system');
+      pollDeploy = await selectOne({
+        title: 'How do you want to run polling?',
+        options: [
+          { label: 'systemd — generate systemd service & timer units (Linux hosts)', value: 'systemd' },
+          { label: 'background — detached watcher via `npm run poll:watch:bg` (containers / no systemd)', value: 'background' },
+          { label: 'none — skip scheduler setup (run `npm run poll` or `poll:watch` manually)', value: 'none' },
+        ],
+        initialIndex: hasSystemd ? 0 : 1,
+      });
+    }
+    if (pollDeploy !== 'none') {
+      pollIntervalMin = Number(await promptInput(
+        'Polling interval in minutes',
+        '3',
+        (v) => {
+          const n = Number(v);
+          return Number.isInteger(n) && n >= 1 && n <= 1440 ? null : 'must be an integer between 1 and 1440';
+        }
+      ));
+    }
   }
 
   const needsCi = Object.values(config.repos).some((r) => r.trigger === 'ci' || r.trigger === 'both');
@@ -764,7 +812,7 @@ async function main() {
 
   printBanner(4, 4, 'Review & Save');
   const validated = validateConfig(config, opts.configPath);
-  printConfigSummaryCard(config, opts.configPath, { runnerLabel, pollIntervalMin });
+  printConfigSummaryCard(config, opts.configPath, { runnerLabel, pollIntervalMin, pollDeploy });
 
   if (await promptYesNo('View raw JSON before saving?', false)) {
     console.log(JSON.stringify(config, null, 2));
@@ -780,7 +828,7 @@ async function main() {
   const repoCount = Object.keys(validated.repos).length;
   printSuccess(`Saved ${shortCfgPath} (${repoCount} repo(s) configured)`);
 
-  writeGeneratedDeploymentFiles(validated, opts.configPath, { runnerLabel, pollIntervalMin });
+  writeGeneratedDeploymentFiles(validated, opts.configPath, { runnerLabel, pollIntervalMin, pollDeploy });
   if (repoCount === 0) {
     console.log('');
     printWarn('No repositories configured yet — re-run `npm run setup` and press Space to check at least one repo.');
