@@ -85,7 +85,7 @@ test('setStatus updates check-runs by id and postTooLargeComment dedupes across 
   fs.writeFileSync(
     fakeGh,
     `#!/usr/bin/env node
-import fs from 'node:fs';
+const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(logFile)}, JSON.stringify(args) + '\\n');
 if (args[0] === 'api' && args.includes('repos/o/r/check-runs')) {

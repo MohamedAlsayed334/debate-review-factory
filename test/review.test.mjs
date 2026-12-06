@@ -25,7 +25,7 @@ function setupEnv() {
   fs.writeFileSync(
     fakeGh,
     `#!/usr/bin/env node
-import fs from 'node:fs';
+const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(ghCallsFile)}, JSON.stringify(args) + '\\n');
 const ghB = JSON.parse(fs.readFileSync(${JSON.stringify(ghBehaviorFile)}, 'utf8'));
@@ -313,7 +313,7 @@ process.exit(code);
   fs.writeFileSync(
     fakeGh,
     `#!/usr/bin/env node
-import fs from 'node:fs';
+const fs = require('node:fs');
 const args = process.argv.slice(2);
 fs.appendFileSync(${JSON.stringify(ghCallsFile)}, JSON.stringify(args) + '\\n');
 if (args[0] === 'pr' && args[1] === 'view') {
