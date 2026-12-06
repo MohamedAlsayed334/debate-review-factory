@@ -1,7 +1,11 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { validateConfig } from '../core/config.mjs';
 import { parseArgs, runPoll, runWatch, sleepAbortable } from '../poller/poll.mjs';
+import { parseBgArgs, startBackgroundWatch, statusBackgroundWatch, stopBackgroundWatch } from '../poller/poll-watch-bg.mjs';
 
 test('runPoll skips ci-only repos, forwards getAuthEnv, tolerates list errors, and honors shutdown flag', async () => {
   const config = validateConfig({
@@ -129,4 +133,37 @@ test('runWatch runs sequentially, survives transient cycle errors, and sleepAbor
   setTimeout(() => ac.abort(), 15);
   await sleepAbortable(10_000, ac.signal);
   assert.ok(Date.now() - start < 1000);
+});
+
+test('poll-watch-bg starts, reports status, prevents duplicates, and stops cleanly', async () => {
+  const opts = parseBgArgs(['start', '--interval', '60', '--dry-run']);
+  assert.equal(opts.action, 'start');
+  assert.deepEqual(opts.forwardArgs, ['--interval', '60', '--dry-run']);
+  assert.throws(() => parseBgArgs(['bogus']), /unknown command/);
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'drf-bg-'));
+  const pidFile = path.join(tmpDir, 'poll-watch.pid');
+  const logFile = path.join(tmpDir, 'poller.log');
+  const fakePoller = path.join(tmpDir, 'fake-poll.mjs');
+  fs.writeFileSync(fakePoller, 'setInterval(() => {}, 1000);\n');
+
+  try {
+    const started = startBackgroundWatch({ pidFile, logFile, pollScript: fakePoller });
+    assert.equal(started.status, 'started');
+    assert.ok(Number.isInteger(started.pid) && started.pid > 0);
+
+    const st = statusBackgroundWatch({ pidFile });
+    assert.equal(st.running, true);
+    assert.equal(st.pid, started.pid);
+
+    const dup = startBackgroundWatch({ pidFile, logFile, pollScript: fakePoller });
+    assert.equal(dup.status, 'already-running');
+    assert.equal(dup.pid, started.pid);
+
+    const stopped = await stopBackgroundWatch({ pidFile, waitMs: 2000 });
+    assert.equal(stopped.status, 'stopped');
+    assert.equal(fs.existsSync(pidFile), false);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

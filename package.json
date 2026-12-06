@@ -35,6 +35,9 @@
     "setup": "node setup/wizard.mjs",
     "poll": "node poller/poll.mjs",
     "poll:watch": "node poller/poll.mjs --watch",
+    "poll:watch:bg": "node poller/poll-watch-bg.mjs start",
+    "poll:watch:status": "node poller/poll-watch-bg.mjs status",
+    "poll:watch:stop": "node poller/poll-watch-bg.mjs stop",
     "ci": "node ci/ci-run.mjs",
     "test": "node --test test/*.test.mjs"
   }
