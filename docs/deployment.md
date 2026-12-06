@@ -67,12 +67,16 @@ If `systemd` or `cron` is unavailable (for example, inside a minimal container o
 development), use the built-in sequential watch loop:
 
 ```bash
-npm run poll:watch                     # polls every 180s (3m)
+npm run poll:watch                     # foreground loop every 180s (3m)
 npm run poll -- --watch --interval 60  # custom interval (10–86400s)
+npm run poll:watch:bg                  # detached background watcher (survives shell exit)
+npm run poll:watch:status              # check if background watcher is running
+npm run poll:watch:stop                # stop background watcher cleanly
 ```
 
 - Cycles run sequentially (the next sleep starts *after* the current poll finishes, preventing overlap).
 - `SIGINT` / `SIGTERM` stops the loop cleanly after any in-flight check or immediately if idle.
+- `poll:watch:bg` writes `state/poll-watch.pid` and appends logs to `poller.log`.
 - `--watch --dry-run` is allowed for terminal previews (since `--dry-run` does not write `.result.json`, eligible PRs are previewed each cycle).
 
 ### macOS and Windows (`poll` mode)
